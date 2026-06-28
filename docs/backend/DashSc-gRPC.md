@@ -2,13 +2,22 @@
 
 DashSc gRPC 在进程内提供 **predict_v2 协议**（`predict_v2.proto`）的 **`GRPCInferenceService` / `ModelStreamInfer`**（服务端流式）。HTTP Frontend（Uvicorn）与 DashSc gRPC **并行监听不同端口**；传输为 **明文 gRPC**（`insecure`），部署到公网时需自行做网络隔离或反向代理/TLS。
 
+> DashSc 使用 **裁剪版** `predict_v2.proto`（源自 Triton / KServe v2 inference protocol），只保留 DashSc 实际使用的 RPC 子集：
+> - 数据面：`ModelStreamInfer`
+> - 健康探针：`ServerLive` / `ServerReady` / `ModelReady`
+> - 轻量发现：`ServerMetadata` / `ModelMetadata`
+>
+> Triton 原协议中的 `ModelInfer`（非流）、`ModelConfig`、`ModelStatistics`、`RepositoryIndex/ModelLoad/ModelUnload`、`SystemSharedMemory*`、`CudaSharedMemory*`、`TraceSetting`、`LogSettings` 以及独立的 `model_config.proto` 均已删除——DashSc 不实现它们，C++/Python 桩不再生成对应类型。surviving message 的字段编号保持原值以兼容 wire。
+
 ## 协议与访问方式
 
 | 项目 | 说明 |
 |------|------|
-| Proto | `rtp_llm/dash_sc/proto/predict_v2.proto`（及 `model_config.proto`） |
+| Proto | `rtp_llm/dash_sc/proto/predict_v2.proto`（DashSc 裁剪子集，self-contained） |
 | 服务名 | `GRPCInferenceService` |
-| RPC | `ModelStreamInfer`（客户端发送一个或多个 `ModelInferRequest`，服务端流式返回 `ModelStreamInferResponse`） |
+| 主 RPC | `ModelStreamInfer`（客户端发送一个或多个 `ModelInferRequest`，服务端流式返回 `ModelStreamInferResponse`） |
+| 健康探针 | `ServerLive` / `ServerReady` / `ModelReady` |
+| 元数据 | `ServerMetadata` / `ModelMetadata`（轻量发现，输入/输出张量列表故意为空） |
 | 地址 | `0.0.0.0:<dash_sc_grpc_server_port>`（与下面端口计算一致） |
 
 任意支持同一 `.proto` 的 gRPC 客户端均可调用；仓库内自带 Python 客户端（见下文）。

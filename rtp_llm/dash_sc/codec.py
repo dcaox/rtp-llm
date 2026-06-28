@@ -660,6 +660,24 @@ def parse_input_ids_from_request(request) -> list[int] | None:
     return _parse_int_tensor_flat(inp, raw)
 
 
+# Sampling scalar table: ``(field_name, default, alias_tensor_names, clamp_non_negative)``.
+# Drives the simple "read first non-None tensor, optionally clamp, assign" cases in
+# ``parse_sampling_params``. Specialised fields (``top_k`` with parameters fallback,
+# ``random_seed`` with no clamp, ``max_new_think_tokens`` with envelope priority,
+# ``stop_words_list``, grammar controls) stay hand-rolled below.
+_SAMPLING_INT_FIELDS: tuple[tuple[str, int, tuple[str, ...], bool], ...] = (
+    ("num_return_sequences", 0, ("num_return_sequences", "n"), True),
+    ("min_new_tokens", 0, ("min_new_tokens", "min_length"), True),
+)
+_SAMPLING_FLOAT_FIELDS: tuple[tuple[str, float, str], ...] = (
+    ("top_p", 1.0, "top_p"),
+    ("temperature", 1.0, "temperature"),
+    ("repetition_penalty", 1.0, "repetition_penalty"),
+    ("frequency_penalty", 0.0, "frequency_penalty"),
+    ("presence_penalty", 0.0, "presence_penalty"),
+)
+
+
 def parse_sampling_params(
     request, ds_attrs: dict[str, Any] | None = None
 ) -> SamplingParams:
@@ -675,17 +693,6 @@ def parse_sampling_params(
     Legacy: if there is no ``top_k`` input, ``request.parameters["top_k"].int64_param``
     is used instead.
     """
-    num_return_sequences = 0
-    top_p = 1.0
-    top_k = 0
-    temperature = 1.0
-    min_new_tokens = 0
-    random_seed: int | None = None
-    repetition_penalty = 1.0
-    frequency_penalty = 0.0
-    presence_penalty = 0.0
-    max_new_think_tokens: int | None = None
-    stop_words_list: tuple[tuple[int, ...], ...] = tuple()
     ds_attrs = ds_attrs if ds_attrs is not None else parse_ds_header_attributes(request)
     (
         max_new_tokens,
@@ -693,16 +700,20 @@ def parse_sampling_params(
         max_total_tokens,
     ) = _parse_max_token_limits(request, ds_attrs)
 
-    v = _parse_optional_scalar_int(request, "num_return_sequences")
-    if v is None:
-        v = _parse_optional_scalar_int(request, "n")
-    if v is not None:
-        num_return_sequences = max(0, v)
+    scalars: dict[str, Any] = {}
+    for field_name, default, aliases, clamp_non_neg in _SAMPLING_INT_FIELDS:
+        value = default
+        for alias in aliases:
+            v = _parse_optional_scalar_int(request, alias)
+            if v is not None:
+                value = max(0, v) if clamp_non_neg else v
+                break
+        scalars[field_name] = value
+    for field_name, default, tensor_name in _SAMPLING_FLOAT_FIELDS:
+        vf = _parse_optional_scalar_float(request, tensor_name)
+        scalars[field_name] = vf if vf is not None else default
 
-    vf = _parse_optional_scalar_float(request, "top_p")
-    if vf is not None:
-        top_p = vf
-
+    top_k = 0
     v = _parse_optional_scalar_int(request, "top_k")
     if v is not None:
         top_k = v
@@ -711,32 +722,9 @@ def parse_sampling_params(
         if p.HasField("int64_param"):
             top_k = int(p.int64_param)
 
-    vf = _parse_optional_scalar_float(request, "temperature")
-    if vf is not None:
-        temperature = vf
+    random_seed: int | None = _parse_optional_scalar_int(request, "seed")
 
-    v = _parse_optional_scalar_int(request, "min_new_tokens")
-    if v is None:
-        v = _parse_optional_scalar_int(request, "min_length")
-    if v is not None:
-        min_new_tokens = max(0, v)
-
-    v = _parse_optional_scalar_int(request, "seed")
-    if v is not None:
-        random_seed = v
-
-    vf = _parse_optional_scalar_float(request, "repetition_penalty")
-    if vf is not None:
-        repetition_penalty = vf
-
-    vf = _parse_optional_scalar_float(request, "frequency_penalty")
-    if vf is not None:
-        frequency_penalty = vf
-
-    vf = _parse_optional_scalar_float(request, "presence_penalty")
-    if vf is not None:
-        presence_penalty = vf
-
+    max_new_think_tokens: int | None = None
     for tensor_name in ("max_think_length", "max_new_think_tokens"):
         v = _parse_optional_scalar_int(request, tensor_name)
         if v is not None:
@@ -744,8 +732,7 @@ def parse_sampling_params(
             break
 
     sw = _parse_stop_words_list_input(request)
-    if sw is not None:
-        stop_words_list = sw
+    stop_words_list = sw if sw is not None else tuple()
 
     response_format, json_format, structural_tag = _parse_grammar_controls(
         request, ds_attrs
@@ -755,20 +742,14 @@ def parse_sampling_params(
         max_new_tokens=max_new_tokens,
         max_new_tokens_from_completion_alias=max_new_tokens_from_completion_alias,
         max_total_tokens=max_total_tokens,
-        num_return_sequences=num_return_sequences,
-        top_p=top_p,
         top_k=top_k,
-        temperature=temperature,
-        min_new_tokens=min_new_tokens,
         random_seed=random_seed,
-        repetition_penalty=repetition_penalty,
-        frequency_penalty=frequency_penalty,
-        presence_penalty=presence_penalty,
         max_new_think_tokens=max_new_think_tokens,
         stop_words_list=stop_words_list,
         response_format=response_format,
         json_format=json_format,
         structural_tag=structural_tag,
+        **scalars,
     )
 
 

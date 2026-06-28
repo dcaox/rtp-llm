@@ -170,27 +170,10 @@ class BackendManager(object):
 
     def stop(self) -> None:
         """Stop the backend manager and cleanup resources"""
-        if self.engine is not None:
-            engine_stop_error: Optional[BaseException] = None
-            nfs_unmount_error: Optional[BaseException] = None
-            try:
-                self.engine.stop()
-            except Exception as e:
-                engine_stop_error = e
-                logging.exception("engine stop failed during backend shutdown")
-            try:
-                _nfs_manager.unmount_all()
-                logging.info("all nfs paths unmounted")
-            except Exception as e:
-                nfs_unmount_error = e
-                logging.exception("nfs unmount failed during backend shutdown")
-
-            if engine_stop_error is not None and nfs_unmount_error is not None:
-                raise nfs_unmount_error from engine_stop_error
-            if engine_stop_error is not None:
-                raise engine_stop_error
-            if nfs_unmount_error is not None:
-                raise nfs_unmount_error
+        if isinstance(self.engine, BaseEngine):
+            _nfs_manager.unmount_all()
+            logging.info("all nfs paths unmounted")
+            self.engine.stop()
 
     def ready(self):
         if isinstance(self.engine, BaseEngine):

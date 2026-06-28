@@ -39,6 +39,7 @@ from rtp_llm.dash_sc.inference.servicer import (
 from rtp_llm.dash_sc.proto import predict_v2_pb2_grpc
 from rtp_llm.dash_sc.proxy.servicer import DashScProxyServicer
 from rtp_llm.dash_sc.server import DashScGrpcServer
+from rtp_llm.dash_sc.test.support.fakes import _FakeAsyncStream, _FakeVisitor
 from rtp_llm.utils.base_model_datatypes import (
     AuxInfo,
     GenerateOutput,
@@ -72,35 +73,6 @@ def _go_chunk(token_ids, finished, prompt_len=4):
         aux_info=AuxInfo(input_len=prompt_len, output_len=len(token_ids)),
     )
     return GenerateOutputs(generate_outputs=[out])
-
-
-class _FakeAsyncStream:
-    def __init__(self, chunks):
-        self._chunks = list(chunks)
-        self._i = 0
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if self._i >= len(self._chunks):
-            raise StopAsyncIteration
-        c = self._chunks[self._i]
-        self._i += 1
-        return c
-
-    async def aclose(self):
-        pass
-
-
-class _FakeVisitor:
-    def __init__(self, chunks):
-        self._chunks = chunks
-        self.captured = []
-
-    async def enqueue(self, generate_input):
-        self.captured.append(generate_input)
-        return _FakeAsyncStream(self._chunks)
 
 
 class DashScProxyInferenceE2ESmokeTest(unittest.IsolatedAsyncioTestCase):

@@ -1,5 +1,5 @@
 """
-Generate Python gRPC stubs for predict_v2 and model_config (pre-generated, no runtime generation).
+Generate Python gRPC stubs for predict_v2 (pre-generated, no runtime generation).
 Same as model_rpc: run once before use; do not generate at server startup.
 
   python -m rtp_llm.dash_sc.generate_proto_py

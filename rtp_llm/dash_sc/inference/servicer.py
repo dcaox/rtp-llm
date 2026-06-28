@@ -17,12 +17,11 @@ from __future__ import annotations
 import inspect
 import logging
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Iterator, Optional
+from typing import Any, AsyncIterator, Optional
 
 import torch
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
-from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.dash_sc.access_log import emit_access_log, emit_query_log
 from rtp_llm.dash_sc.access_record import GrpcAccessRecord, to_optional_int
 from rtp_llm.dash_sc.codec import (
@@ -35,13 +34,12 @@ from rtp_llm.dash_sc.codec import (
     OtherParams,
     SamplingParams,
     _token_ids_list_from_generate_output,
-    build_finish_reason_done_response,
     build_parameter_error_response,
-    build_stream_response_from_generate_outputs,
     iter_fake_model_stream_infer,
     parse_dash_sc_grpc_request,
     prepend_to_generated_ids_tensor,
 )
+from rtp_llm.dash_sc.inference.response_emitter import EmitContext, ResponseEmitter
 from rtp_llm.dash_sc.grpc_metrics import (
     report_arrival,
     report_chunk,
@@ -50,7 +48,6 @@ from rtp_llm.dash_sc.grpc_metrics import (
 from rtp_llm.dash_sc.proto import predict_v2_pb2, predict_v2_pb2_grpc
 from rtp_llm.dash_sc.repetition_monitor import RequestRepetitionMonitorConfig
 from rtp_llm.frontend.request_id_generator import generate_request_id
-from rtp_llm.metrics import AccMetrics, kmonitor
 from rtp_llm.server.request_headers import (
     extract_correlation_request_id,
     extract_request_headers,
@@ -59,20 +56,37 @@ from rtp_llm.server.request_headers import (
 from rtp_llm.utils.base_model_datatypes import GenerateInput, RequestInfo
 from rtp_llm.utils.util import AtomicCounter
 
-# Phase-2 dash_sc_request_id (response infer.id) suffix; keeps client able to tell
-# the two response halves apart. NOT applied to the dashscope-side trace_id, which
-# must stay identical across phases for end-to-end log search to work.
-_PHASE2_SUFFIX = "-2"
-# Body inserted between think_start_tag and think_end_tag to form the "empty think"
-# block that becomes phase-2 prompt body. DSV4 protocol convention: a single LF.
-_EMPTY_THINK_BODY = "\n"
-# DSV4: token id == 1 signals "stop thinking immediately" mid-stream. Mirrors the
-# default in ``GenerateEnvConfig.think_terminate_token_id`` (single source of truth
-# for production; this constant exists so unit tests don't have to repeat it).
-_DEFAULT_TERMINATE_TOKEN_ID = 1
 _INT32_MAX = 2_147_483_647
 _FINISH_REASON_NOT_FINISHED = 2
 _PARTIAL_RESPONSE_METADATA = (("x-dashscope-partialresponse", "true"),)
+
+# Constants advertised by the lightweight metadata RPCs. Kept inline because
+# the values are pure protocol labels (Triton/KServe v2 metadata) - they do
+# not gate any logic and we never bump them in lockstep with engine version.
+_SERVER_NAME = "dash_sc"
+_SERVER_VERSION = "1"
+_MODEL_VERSION = "1"
+_MODEL_PLATFORM = "rtp_llm"
+
+# FtRuntimeException buckets that map to a clean dashllm finish_reason (200 +
+# explicit reason) instead of the gRPC error channel. Anything not in this map
+# falls through to the generic backend-error path.
+_FT_FINISH_REASON_MAP = {
+    ExceptionType.GENERATE_TIMEOUT: FINISH_REASON_STOP_TIMEOUT,
+    ExceptionType.ERROR_INPUT_FORMAT_ERROR: FINISH_REASON_STOP_ENGINE_PARAM,
+    ExceptionType.NO_PROMPT_ERROR: FINISH_REASON_STOP_ENGINE_PARAM,
+    ExceptionType.EMPTY_PROMPT_ERROR: FINISH_REASON_STOP_ENGINE_PARAM,
+    ExceptionType.INVALID_PARAMS: FINISH_REASON_STOP_ENGINE_PARAM,
+    ExceptionType.CANCELLED_ERROR: FINISH_REASON_ABORT,
+}
+_FT_LOG_LABELS = {
+    ExceptionType.GENERATE_TIMEOUT: "generate timeout",
+    ExceptionType.ERROR_INPUT_FORMAT_ERROR: "parameter error",
+    ExceptionType.NO_PROMPT_ERROR: "parameter error",
+    ExceptionType.EMPTY_PROMPT_ERROR: "parameter error",
+    ExceptionType.INVALID_PARAMS: "parameter error",
+    ExceptionType.CANCELLED_ERROR: "engine cancelled",
+}
 
 
 def _exception_metric_code(error_code: Any) -> str:
@@ -97,16 +111,9 @@ def _set_access_backend_error_code(access_agg: Any, e: BaseException) -> None:
         access_agg.backend_error_code = str(raw_code)
 
 
-def stream_log_tag(
-    *, request_id_numeric: int, trace_id: str, phase: Optional[int] = None
-) -> str:
-    """Align with C++ ``GenerateStream::streamLogTag()`` for log correlation.
-
-    ``phase`` is appended only when set, so phase-1 logs stay byte-identical to the
-    pre-refactor format and grep patterns keep working.
-    """
-    base = f"request_id={request_id_numeric} trace_id={trace_id}"
-    return f"{base} phase={phase}" if phase is not None else base
+def stream_log_tag(*, request_id_numeric: int, trace_id: str) -> str:
+    """Align with C++ ``GenerateStream::streamLogTag()`` for log correlation."""
+    return f"request_id={request_id_numeric} trace_id={trace_id}"
 
 
 def _headers_from_invocation_metadata(
@@ -173,10 +180,6 @@ def _encode_tag(tokenizer: Any, text: str) -> list[int]:
     return list(hf_tok.encode(text, add_special_tokens=False))
 
 
-def _is_deepseek_v4(model_type: Optional[str]) -> bool:
-    return str(model_type or "").replace("-", "_").lower() == "deepseek_v4"
-
-
 def _matched_echo_prefix_ids(
     input_ids_list: list[int], echo_prefix_ids: Optional[list[int]]
 ) -> list[int]:
@@ -198,23 +201,15 @@ class _ThinkRuntime:
 
     Built once in ``DashScInferenceServicer.__init__`` (or by a caller via
     :func:`build_think_runtime`) so the hot path skips repeated
-    ``tokenizer.encode`` / model_type comparisons / vocab lookups. All fields are
-    immutable ``tuple``/``int``/``bool`` so the same instance is safely shared
-    across concurrent requests.
+    ``tokenizer.encode`` / vocab lookups. All fields are immutable
+    ``tuple``/``int`` so the same instance is safely shared across concurrent
+    requests.
 
     Fields:
       ``bos_tokens``         encode(think_start_tag), e.g. ``<think>\\n``
       ``eos_tokens``         encode(think_end_tag),   e.g. ``</think>\\n\\n``
-      ``empty_tokens``       encode(start + body + end); used as phase-2 prompt body
       ``close_token_id``     first id of ``eos_tokens`` (the ``</think>`` token);
                              ``None`` when ``eos_tokens`` is empty
-      ``terminate_token_id`` token id that signals "stop thinking immediately" mid-
-                             stream (DSV4: 1). ``None`` disables the token-terminate
-                             branch (the regular ``</think>`` path keeps working).
-      ``phase2_enabled``     ``is_dsv4 and bool(empty_tokens)``. ``terminate_token_id``
-                             is intentionally *not* part of this gate — even with the
-                             token-terminate branch off, dsv4 still needs the
-                             phase-2-on-close machinery.
       ``eos_token_id``       tokenizer.eos_token_id; written to dashllm
                              ``stop_token_id`` response param
       ``max_token_id``       ``len(tokenizer) - 1``; written to dashllm
@@ -223,10 +218,7 @@ class _ThinkRuntime:
 
     bos_tokens: tuple[int, ...] = ()
     eos_tokens: tuple[int, ...] = ()
-    empty_tokens: tuple[int, ...] = ()
     close_token_id: Optional[int] = None
-    terminate_token_id: Optional[int] = None
-    phase2_enabled: bool = False
     eos_token_id: Optional[int] = None
     max_token_id: Optional[int] = None
 
@@ -234,25 +226,23 @@ class _ThinkRuntime:
 def build_think_runtime(
     tokenizer: Any,
     generate_env_config: Any,
-    model_type: Optional[str],
+    model_type: Optional[str] = None,
     *,
-    terminate_token_id: Optional[int] = _DEFAULT_TERMINATE_TOKEN_ID,
     eos_token_id: Optional[int] = None,
     max_token_id: Optional[int] = None,
 ) -> _ThinkRuntime:
     """Pre-compute the per-startup think/dashllm snapshot.
 
-    ``terminate_token_id`` defaults to ``_DEFAULT_TERMINATE_TOKEN_ID`` (1, the
-    DSV4 convention). Pass ``None`` or any value ``<= 0`` to disable the
-    token-terminate branch entirely.
-
     ``eos_token_id`` / ``max_token_id`` of ``None`` fall back to tokenizer-derived
     values; explicit values from the caller win.
 
-    Returns a safe-empty runtime (``phase2_enabled=False``, all token tuples
-    empty) when ``tokenizer`` or ``generate_env_config`` is ``None``, matching
-    the "missing tokenizer" fallback shape the previous derive helpers produced.
+    Returns a safe-empty runtime (all token tuples empty) when ``tokenizer`` or
+    ``generate_env_config`` is ``None``, matching the "missing tokenizer"
+    fallback shape the previous derive helpers produced. ``model_type`` is
+    accepted for backwards-compat with call sites but no longer participates in
+    runtime shape decisions.
     """
+    del model_type  # unused
     eos_tid = (
         eos_token_id
         if eos_token_id is not None
@@ -261,14 +251,8 @@ def build_think_runtime(
     max_tid = (
         max_token_id if max_token_id is not None else _derive_max_token_id(tokenizer)
     )
-    term_id = (
-        int(terminate_token_id)
-        if terminate_token_id is not None and int(terminate_token_id) > 0
-        else None
-    )
     if tokenizer is None or generate_env_config is None:
         return _ThinkRuntime(
-            terminate_token_id=term_id,
             eos_token_id=eos_tid,
             max_token_id=max_tid,
         )
@@ -276,74 +260,14 @@ def build_think_runtime(
     think_end_tag = _decode_env_tag(generate_env_config, "think_end_tag")
     bos_tokens = tuple(_encode_tag(tokenizer, think_start_tag))
     eos_tokens = tuple(_encode_tag(tokenizer, think_end_tag))
-    empty_tokens = tuple(
-        _encode_tag(tokenizer, think_start_tag + _EMPTY_THINK_BODY + think_end_tag)
-    )
     close_token_id = int(eos_tokens[0]) if eos_tokens else None
-    phase2_enabled = _is_deepseek_v4(model_type) and bool(empty_tokens)
     return _ThinkRuntime(
         bos_tokens=bos_tokens,
         eos_tokens=eos_tokens,
-        empty_tokens=empty_tokens,
         close_token_id=close_token_id,
-        terminate_token_id=term_id,
-        phase2_enabled=phase2_enabled,
         eos_token_id=eos_tid,
         max_token_id=max_tid,
     )
-
-
-def _phase2_input_ids_for_deepseek_v4(
-    input_ids_list: list[int],
-    matched_bos_ids: list[int],
-    empty_think_tokens: list[int],
-) -> list[int]:
-    base = list(input_ids_list)
-    if matched_bos_ids and base[-len(matched_bos_ids) :] == matched_bos_ids:
-        base = base[: -len(matched_bos_ids)]
-    return base + list(empty_think_tokens)
-
-
-def _strip_trailing_eos(
-    generated_ids: list[int], eos_seq: tuple[int, ...]
-) -> list[int]:
-    """Drop a single trailing ``eos_seq`` match from ``generated_ids``.
-
-    Phase-2 sometimes ends its answer with a structural ``</think>\\n\\n``
-    closing tag mirroring the empty-think prompt body — that artifact must not
-    leak into the dashscope-side ``content`` field.
-    """
-    n = len(eos_seq)
-    if n == 0 or len(generated_ids) < n:
-        return generated_ids
-    if list(generated_ids[-n:]) == list(eos_seq):
-        return list(generated_ids[:-n])
-    return generated_ids
-
-
-def _split_on_first_close(
-    generated_ids: list[int],
-    close_token_id: Optional[int],
-    eos_seq: tuple[int, ...],
-) -> tuple[Optional[int], list[int]]:
-    """Find the first ``close_token_id`` and return ``(idx, post_close_ids)``.
-
-    The post-close suffix has the rest of ``eos_seq`` consumed if it appears
-    immediately after the close token, so a multi-token ``</think>\\n\\n`` is
-    treated as a single boundary. Returns ``(None, generated_ids)`` if the
-    close token is not present.
-    """
-    if close_token_id is None:
-        return None, list(generated_ids)
-    for i, tid in enumerate(generated_ids):
-        if tid == close_token_id:
-            tail_start = i + 1
-            if len(eos_seq) > 1:
-                rest = list(eos_seq[1:])
-                if list(generated_ids[tail_start : tail_start + len(rest)]) == rest:
-                    tail_start += len(rest)
-            return i, list(generated_ids[tail_start:])
-    return None, list(generated_ids)
 
 
 def _make_generate_input(
@@ -371,42 +295,6 @@ def _make_generate_input(
             source_role="dash",
         ),
     )
-
-
-async def _close_async_stream_if_possible(stream: Any, tag: str) -> None:
-    close = getattr(stream, "aclose", None)
-    if not callable(close):
-        return
-    try:
-        result = close()
-        if inspect.isawaitable(result):
-            await result
-    except Exception as e:
-        logging.warning("[DashScGrpc] [%s] phase-1 stream close failed: %s", tag, e)
-
-
-def _phase2_max_new_tokens_for_completion_alias(
-    sampling: SamplingParams,
-    generate_think_token_num: Optional[int],
-) -> int:
-    max_new_tokens = int(sampling.max_new_tokens)
-    if (
-        sampling.max_total_tokens is not None
-        and sampling.max_total_tokens > 0
-        and generate_think_token_num is not None
-    ):
-        max_new_tokens = min(
-            max_new_tokens,
-            max(0, int(sampling.max_total_tokens) - int(generate_think_token_num)),
-        )
-    return max_new_tokens
-
-
-def _clone_generate_config(generate_config: GenerateConfig) -> GenerateConfig:
-    cloned_config = generate_config.model_copy(deep=True)
-    # Phase-2 must re-enter routing; copied role_addrs would bypass FlexLB master.
-    cloned_config.role_addrs = []
-    return cloned_config
 
 
 def _apply_request_overrides(
@@ -481,7 +369,6 @@ async def iter_real_model_stream_infer(
     tokenizer: Any = None,
     generate_env_config: Any = None,
     think_runtime: Optional[_ThinkRuntime] = None,
-    phase2_request_id_factory: Optional[Callable[[], int]] = None,
     access_agg: Any = None,
     yield_access_stats: bool = False,
 ) -> AsyncIterator[predict_v2_pb2.ModelStreamInferResponse]:
@@ -504,9 +391,8 @@ async def iter_real_model_stream_infer(
 
     ``think_runtime`` is the init-time-resolved think/dashllm snapshot
     (:class:`_ThinkRuntime`). Caller (servicer) builds it once via
-    :func:`build_think_runtime` so the hot path skips repeated tokenizer.encode /
-    model_type comparisons. ``None`` means "no think state" (phase-2 disabled, all
-    dashllm limit params null).
+    :func:`build_think_runtime` so the hot path skips repeated tokenizer.encode
+    calls. ``None`` means "no think state" (all dashllm limit params null).
 
     Hot-path layout: dashscope-serving doesn't ship ``stop_words_list`` per request,
     so 99% of calls hit the fast branch (empty ``existing``) and skip the dedup set
@@ -573,18 +459,8 @@ async def iter_real_model_stream_infer(
         # reading them here is O(1) and avoids per-request tokenizer.encode.
         eos_id = runtime.eos_token_id
         max_id = runtime.max_token_id
-        term_id = runtime.terminate_token_id
         think_close_token_id = runtime.close_token_id
         max_new_tokens = int(getattr(generate_config, "max_new_tokens", 0) or 0)
-        matched_think_bos_ids = matched_echo_ids or _matched_echo_prefix_ids(
-            input_ids_list, list(runtime.bos_tokens)
-        )
-        # ``runtime.phase2_enabled`` is the init-time gate (model_type + empty_tokens
-        # availability). ``in_think_mode`` is per-request — ``add_thinking_params``
-        # sets it from generate_config and a request can override it.
-        phase2_enabled = runtime.phase2_enabled and bool(
-            getattr(generate_config, "in_think_mode", False)
-        )
         cumulative_sent_ids: list[int] = []
         generate_think_token_num: Optional[int] = None
         generate_input = _make_generate_input(
@@ -598,26 +474,34 @@ async def iter_real_model_stream_infer(
         logging.debug("[DashScGrpc] [%s] generate_input: %s", tag, generate_input)
         logging.info(
             "[DashScGrpc] [%s] ENTRY input_ids_len=%d head=%s tail=%s "
-            "model_name=%s is_streaming=%s phase2_enabled=%s",
+            "model_name=%s is_streaming=%s",
             tag,
             len(input_ids_list),
             input_ids_list[:8],
             input_ids_list[-4:] if len(input_ids_list) > 8 else None,
             getattr(request, "model_name", None),
             is_streaming,
-            phase2_enabled,
         )
         request_shape = list(request.inputs[0].shape) if request.inputs else None
+        emitter = ResponseEmitter(
+            EmitContext(
+                dash_sc_request_id=str(request.id),
+                model_name=request.model_name,
+                request_log_tag=tag,
+                request_input_ids=input_ids_list,
+                return_input_ids=other.return_input_ids,
+                is_streaming=is_streaming,
+                generate_config=generate_config,
+                eos_token_id=eos_id,
+                max_token_id=max_id,
+                request_shape=request_shape,
+            )
+        )
+
+        def _yield(pair):
+            return pair if yield_access_stats else pair[0]
+
         chunk_idx = 0
-        phase2_needed = False
-        # One-shot guard: ``phase2_triggered`` flips True the instant we
-        # commit to phase-2 (before the ``await backend_visitor.enqueue``
-        # below). It pins the invariant "at most ONE phase-2 enqueue per
-        # ModelStreamInfer request" — even if some future refactor lets the
-        # term-token detection or natural-finish fall-through re-fire,
-        # ``phase2_triggered`` blocks the second entry. Tracking only one
-        # boolean keeps the guard cheap on the hot path.
-        phase2_triggered = False
         stream = await backend_visitor.enqueue(generate_input)
         async for go in stream:
             chunk_idx += 1
@@ -637,156 +521,28 @@ async def iter_real_model_stream_infer(
                 # model_rpc_client copies the final submitted role_addrs here.
                 access_agg.record_role_addrs(aux_info.role_addrs, phase="phase1")
             if not generated_ids and not out_py.finished:
-                response = build_stream_response_from_generate_outputs(
-                    dash_sc_request_id=request.id,
-                    model_name=request.model_name,
-                    go=go,
-                    request_log_tag=tag,
-                    request_input_ids=input_ids_list,
-                    return_input_ids=other.return_input_ids,
-                    is_streaming=is_streaming,
-                    generate_config=generate_config,
-                    eos_token_id=eos_id,
-                    max_token_id=max_id,
-                    _request_shape=request_shape,
+                yield _yield(
+                    emitter.empty_chunk(
+                        go,
+                        prompt_token_num=prompt_token_num,
+                        prompt_cached_token_num=prompt_cached_token_num,
+                    )
                 )
-                stats = (
-                    0,
-                    False,
-                    _FINISH_REASON_NOT_FINISHED,
-                    prompt_token_num,
-                    prompt_cached_token_num,
-                    (),
-                )
-                yield (response, stats) if yield_access_stats else response
                 continue
             ids_for_accounting = generated_ids
             if should_echo and not echoed and generated_ids:
                 ids_for_accounting = matched_echo_ids + generated_ids
-            close_offset: Optional[int] = None
-            term_offset: Optional[int] = None
-            if generate_think_token_num is None:
-                if think_close_token_id is not None:
-                    for offset, token_id in enumerate(ids_for_accounting):
-                        if token_id == think_close_token_id:
-                            close_offset = offset
-                            break
-                if (
-                    phase2_enabled
-                    and not phase2_triggered
-                    and term_id is not None
-                    and term_id in generated_ids
-                ):
-                    term_in_generated = generated_ids.index(term_id)
-                    term_offset = term_in_generated
-                    if should_echo and not echoed and generated_ids:
-                        term_offset += len(matched_echo_ids)
-                if close_offset is not None and (
-                    term_offset is None or close_offset < term_offset
-                ):
-                    generate_think_token_num = (
-                        len(cumulative_sent_ids) + close_offset + 1
-                    )
-                    # Natural ``</think>`` close keeps the stream single-phase
-                    # (DashLLM-aligned). Phase-2 is exclusively triggered by
-                    # the terminate-token-id (DSV4 token 1) path below — see
-                    # the comment block near ``phase2_triggered`` init.
-            if (
-                phase2_enabled
-                and not phase2_triggered
-                and term_id is not None
-                and generate_think_token_num is None
-                and generated_ids
-                and term_id in generated_ids
-            ):
-                generated_ids = generated_ids[: generated_ids.index(term_id)]
-                ids_for_accounting = generated_ids
-                if should_echo and not echoed and generated_ids:
-                    ids_for_accounting = matched_echo_ids + generated_ids
-                generate_think_token_num = len(cumulative_sent_ids) + len(
-                    ids_for_accounting
-                )
-                will_do_phase2 = True
-                if sampling.max_new_tokens_from_completion_alias:
-                    will_do_phase2 = (
-                        _phase2_max_new_tokens_for_completion_alias(
-                            sampling, generate_think_token_num
+            # Single-phase thinking: when a ``</think>`` close token shows up
+            # in the first chunk that contains one, snapshot the cumulative
+            # think-token count for the response param. Content tokens after
+            # close stay in the same stream.
+            if generate_think_token_num is None and think_close_token_id is not None:
+                for offset, token_id in enumerate(ids_for_accounting):
+                    if token_id == think_close_token_id:
+                        generate_think_token_num = (
+                            len(cumulative_sent_ids) + offset + 1
                         )
-                        > 0
-                    )
-                cumulative_sent_ids.extend(ids_for_accounting)
-                # Yield thinking content (always intermediate)
-                if generated_ids:
-                    response = build_stream_response_from_generate_outputs(
-                        dash_sc_request_id=request.id,
-                        model_name=request.model_name,
-                        go=go,
-                        request_log_tag=tag,
-                        request_input_ids=input_ids_list,
-                        return_input_ids=other.return_input_ids,
-                        is_streaming=is_streaming,
-                        generate_config=generate_config,
-                        eos_token_id=eos_id,
-                        max_token_id=max_id,
-                        generate_think_token_num=generate_think_token_num,
-                        _request_shape=request_shape,
-                        stream_finished=False,
-                        token_ids=generated_ids,
-                    )
-                    if should_echo and not echoed:
-                        if prepend_to_generated_ids_tensor(
-                            response.infer_response, matched_echo_ids
-                        ):
-                            echoed = True
-                    stats = (
-                        len(ids_for_accounting),
-                        False,
-                        _FINISH_REASON_NOT_FINISHED,
-                        prompt_token_num,
-                        prompt_cached_token_num,
-                        ids_for_accounting,
-                    )
-                    yield (response, stats) if yield_access_stats else response
-                # Yield </think> close tokens
-                if runtime.eos_tokens:
-                    eos_response = build_stream_response_from_generate_outputs(
-                        dash_sc_request_id=request.id,
-                        model_name=request.model_name,
-                        go=go,
-                        request_log_tag=tag,
-                        request_input_ids=input_ids_list,
-                        return_input_ids=other.return_input_ids,
-                        is_streaming=is_streaming,
-                        generate_config=generate_config,
-                        eos_token_id=eos_id,
-                        max_token_id=max_id,
-                        generate_think_token_num=generate_think_token_num,
-                        finish_reason_override=(
-                            FINISH_REASON_LENGTH if not will_do_phase2 else None
-                        ),
-                        _request_shape=request_shape,
-                        stream_finished=not will_do_phase2,
-                        token_ids=list(runtime.eos_tokens),
-                    )
-                    eos_finished = not will_do_phase2
-                    eos_finish_reason = (
-                        FINISH_REASON_LENGTH
-                        if eos_finished
-                        else _FINISH_REASON_NOT_FINISHED
-                    )
-                    stats = (
-                        len(runtime.eos_tokens),
-                        eos_finished,
-                        eos_finish_reason,
-                        prompt_token_num,
-                        prompt_cached_token_num,
-                        runtime.eos_tokens,
-                    )
-                    yield (
-                        (eos_response, stats) if yield_access_stats else eos_response
-                    )
-                phase2_needed = will_do_phase2
-                break
+                        break
             cumulative_sent_ids.extend(ids_for_accounting)
             finish_reason_override = None
             if (
@@ -795,43 +551,28 @@ async def iter_real_model_stream_infer(
                 and len(cumulative_sent_ids) >= max_new_tokens
             ):
                 finish_reason_override = FINISH_REASON_LENGTH
-            response = build_stream_response_from_generate_outputs(
-                dash_sc_request_id=request.id,
-                model_name=request.model_name,
-                go=go,
-                request_log_tag=tag,
-                request_input_ids=input_ids_list,
-                return_input_ids=other.return_input_ids,
-                is_streaming=is_streaming,
-                generate_config=generate_config,
-                eos_token_id=eos_id,
-                max_token_id=max_id,
-                generate_think_token_num=generate_think_token_num,
-                finish_reason_override=finish_reason_override,
-                _request_shape=request_shape,
-            )
-            if should_echo and not echoed and generated_ids:
-                if prepend_to_generated_ids_tensor(
-                    response.infer_response, matched_echo_ids
-                ):
-                    echoed = True
             response_finished = bool(out_py.finished)
             response_finish_reason = (
                 finish_reason_override
                 if finish_reason_override is not None
                 else (0 if response_finished else _FINISH_REASON_NOT_FINISHED)
             )
-            stats = (
-                len(ids_for_accounting),
-                response_finished,
-                response_finish_reason,
-                prompt_token_num,
-                prompt_cached_token_num,
-                ids_for_accounting,
+            response, stats = emitter.chunk(
+                go,
+                ids_for_accounting=ids_for_accounting,
+                response_finished=response_finished,
+                response_finish_reason=response_finish_reason,
+                prompt_token_num=prompt_token_num,
+                prompt_cached_token_num=prompt_cached_token_num,
+                generate_think_token_num=generate_think_token_num,
+                finish_reason_override=finish_reason_override,
             )
+            if should_echo and not echoed and generated_ids:
+                if prepend_to_generated_ids_tensor(
+                    response.infer_response, matched_echo_ids
+                ):
+                    echoed = True
             yield (response, stats) if yield_access_stats else response
-            if phase2_needed:
-                break
         if chunk_idx:
             logging.debug(
                 "[DashScGrpc] [%s] real infer done: output_chunks=%s",
@@ -840,313 +581,27 @@ async def iter_real_model_stream_infer(
             )
         if chunk_idx == 0:
             logging.warning("[DashScGrpc] [%s] empty outputs_list", tag)
-            response = predict_v2_pb2.ModelStreamInferResponse(
-                error_message="empty outputs_list from backend",
-            )
-            stats = (0, None, None, len(input_ids_list), 0, ())
-            yield (response, stats) if yield_access_stats else response
+            yield _yield(emitter.error("empty outputs_list from backend"))
             return
-        # No implicit natural-finish phase-2 trigger here. DashLLM-aligned
-        # policy: phase-2 is exclusively initiated by terminate_token_id
-        # (DSV4 token 1) in the think phase. If phase-1 reaches stream end
-        # without ever emitting close or term token, treat the whole stream
-        # as reasoning content — do NOT silently restart with empty-think.
-        if phase2_needed:
-            await _close_async_stream_if_possible(stream, tag)
-        if phase2_needed and not phase2_triggered:
-            # One-shot pin BEFORE any await so a future / unexpected re-entry
-            # cannot double-fire phase-2. Set before metric report so even an
-            # accidental re-entry by the metric call would still be guarded.
-            phase2_triggered = True
-            # Phase-2 entry metric — operators alarm on spikes (think-abort
-            # rate). Wrapped in try/except so metric failure never breaks the
-            # response stream.
-            try:
-                kmonitor.report(
-                    AccMetrics.DASH_SC_DSV4_PHASE2_QPS_METRIC,
-                    1,
-                    {
-                        "protocol": "dash_sc_grpc",
-                        "model": str(request.model_name or "unknown"),
-                    },
-                )
-            except Exception as metric_err:
-                logging.warning(
-                    "[DashScGrpc] [%s] phase-2 metric report failed: %s",
-                    tag,
-                    metric_err,
-                )
-        if phase2_needed:
-            phase2_config = _clone_generate_config(generate_config)
-            phase2_config.in_think_mode = False
-            if hasattr(phase2_config, "thinking"):
-                phase2_config.thinking = False
-            if sampling.max_new_tokens_from_completion_alias:
-                phase2_config.max_new_tokens = (
-                    _phase2_max_new_tokens_for_completion_alias(
-                        sampling, generate_think_token_num
-                    )
-                )
-            # trace_id stays equal across phases so the dashscope log search
-            # aggregates both halves under a single trace; phase distinction is
-            # carried by request_log_tag (phase=2) and by the ``-2`` suffix on
-            # the response infer.id (client-facing).
-            phase2_config.trace_id = trace_str
-            phase2_input_ids = _phase2_input_ids_for_deepseek_v4(
-                input_ids_list, matched_think_bos_ids, list(runtime.empty_tokens)
-            )
-            phase2_request_id = (
-                phase2_request_id_factory()
-                if phase2_request_id_factory is not None
-                else rtp_llm_request_id
-            )
-            phase2_tag = stream_log_tag(
-                request_id_numeric=phase2_request_id, trace_id=trace_str, phase=2
-            )
-            phase2_generate_input = _make_generate_input(
-                request_id=phase2_request_id,
-                input_ids_list=phase2_input_ids,
-                generate_config=phase2_config,
-                invocation_metadata=invocation_metadata,
-                request_headers=other.request_headers,
-            )
-            logging.debug(
-                "[DashScGrpc] [%s] phase-2 generate_input: %s",
-                phase2_tag,
-                phase2_generate_input,
-            )
-            phase2_stream = await backend_visitor.enqueue(phase2_generate_input)
-            phase2_cumulative_sent_ids: list[int] = []
-
-            def _build_phase2_response(
-                resp_go: Any,
-            ) -> predict_v2_pb2.ModelStreamInferResponse:
-                resp_out = resp_go.generate_outputs[0]
-                resp_ids = _token_ids_list_from_generate_output(resp_out)
-                phase2_cumulative_sent_ids.extend(resp_ids)
-                phase2_max_new_tokens = int(
-                    getattr(phase2_config, "max_new_tokens", 0) or 0
-                )
-                finish_reason_override = None
-                if (
-                    resp_out.finished
-                    and phase2_max_new_tokens > 0
-                    and len(phase2_cumulative_sent_ids) >= phase2_max_new_tokens
-                ):
-                    finish_reason_override = FINISH_REASON_LENGTH
-                response_finished = bool(resp_out.finished)
-                response_finish_reason = (
-                    finish_reason_override
-                    if finish_reason_override is not None
-                    else (0 if response_finished else _FINISH_REASON_NOT_FINISHED)
-                )
-                aux_info = getattr(resp_out, "aux_info", None)
-                prompt_token_num = (
-                    int(aux_info.input_len)
-                    if aux_info is not None
-                    else len(phase2_input_ids)
-                )
-                prompt_cached_token_num = (
-                    int(aux_info.reuse_len) if aux_info is not None else 0
-                )
-                if (
-                    access_agg is not None
-                    and aux_info is not None
-                    and aux_info.role_addrs
-                ):
-                    # model_rpc_client copies the final submitted role_addrs here.
-                    access_agg.record_role_addrs(aux_info.role_addrs, phase="phase2")
-                response = build_stream_response_from_generate_outputs(
-                    dash_sc_request_id=f"{request.id}{_PHASE2_SUFFIX}",
-                    model_name=request.model_name,
-                    go=resp_go,
-                    request_log_tag=phase2_tag,
-                    request_input_ids=phase2_input_ids,
-                    return_input_ids=other.return_input_ids,
-                    is_streaming=is_streaming,
-                    generate_config=phase2_config,
-                    eos_token_id=eos_id,
-                    max_token_id=max_id,
-                    generate_think_token_num=generate_think_token_num,
-                    finish_reason_override=finish_reason_override,
-                    _request_shape=request_shape,
-                )
-                stats = (
-                    len(resp_ids),
-                    response_finished,
-                    response_finish_reason,
-                    prompt_token_num,
-                    prompt_cached_token_num,
-                    resp_ids,
-                )
-                return response, stats
-
-            # Phase-2 sanitization. The phase-2 prompt ends with
-            # ``<think>\n</think>\n\n``; the model occasionally interprets that
-            # as "think + close again" instead of "content only from here".
-            # Two failure modes observed in MRCR:
-            #
-            #   Case A (leading thinking + answer):
-            #     phase-2 emits ``[reasoning..., </think>, answer...]``. Pre-
-            #     close tokens are accidental reasoning and must NOT reach
-            #     ``content``. Discard them, drop the close + eos rest, emit
-            #     only post-close.
-            #
-            #   Case B (clean answer + trailing eos artifact):
-            #     phase-2 emits ``[answer..., </think>\n\n]`` and then EOSes.
-            #     Pre-close tokens ARE the real content. Keep them, drop only
-            #     the trailing close + eos rest.
-            #
-            # The two cases are distinguished by whether tokens follow the
-            # close: post-close non-empty → Case A; post-close empty AND chunk
-            # finished → Case B; otherwise ambiguous (close split across
-            # chunks) → default to Case A so the next chunk's content streams
-            # cleanly. Pre-close chunks are buffered in ``phase2_pending``
-            # until classification completes.
-            phase2_pending: list[Any] = []
-            phase2_seen_close = False
-
-            def _flush_phase2_pending() -> (
-                Iterator[predict_v2_pb2.ModelStreamInferResponse]
-            ):
-                """Yield buffered chunks, stripping a trailing eos artifact
-                from whichever chunk carries the finish flag."""
-                for buf_go in phase2_pending:
-                    buf_out = buf_go.generate_outputs[0]
-                    if buf_out.finished and runtime.eos_tokens:
-                        buf_ids = _token_ids_list_from_generate_output(buf_out)
-                        cleaned = _strip_trailing_eos(buf_ids, runtime.eos_tokens)
-                        if cleaned != buf_ids:
-                            buf_out.output_ids = torch.tensor(
-                                cleaned, dtype=torch.int32
-                            )
-                    resp, stats = _build_phase2_response(buf_go)
-                    yield (resp, stats) if yield_access_stats else resp
-
-            async for go in phase2_stream:
-                if not go.generate_outputs:
-                    raise ValueError("empty generate_outputs in phase-2 backend chunk")
-                out_py = go.generate_outputs[0]
-                generated_ids = _token_ids_list_from_generate_output(out_py)
-                if not generated_ids and not out_py.finished:
-                    continue
-
-                if phase2_seen_close:
-                    # Past the boundary: trailing-eos cleanup on the final
-                    # chunk, otherwise pass through.
-                    if out_py.finished and runtime.eos_tokens:
-                        cleaned = _strip_trailing_eos(generated_ids, runtime.eos_tokens)
-                        if cleaned != generated_ids:
-                            generated_ids = cleaned
-                            out_py.output_ids = torch.tensor(
-                                generated_ids, dtype=torch.int32
-                            )
-                    if generated_ids or out_py.finished:
-                        resp, stats = _build_phase2_response(go)
-                        yield (resp, stats) if yield_access_stats else resp
-                    continue
-
-                close_idx, post_close = _split_on_first_close(
-                    generated_ids, think_close_token_id, runtime.eos_tokens
-                )
-                if close_idx is None:
-                    phase2_pending.append(go)
-                    if out_py.finished:
-                        # No close ever — buffered chunks are all content.
-                        for item in _flush_phase2_pending():
-                            yield item
-                        phase2_pending = []
-                    continue
-
-                if post_close:
-                    # Case A: discard pending + emit post-close.
-                    phase2_pending = []
-                    phase2_seen_close = True
-                    if out_py.finished and runtime.eos_tokens:
-                        post_close = _strip_trailing_eos(post_close, runtime.eos_tokens)
-                    out_py.output_ids = torch.tensor(post_close, dtype=torch.int32)
-                    if post_close or out_py.finished:
-                        resp, stats = _build_phase2_response(go)
-                        yield (resp, stats) if yield_access_stats else resp
-                elif out_py.finished:
-                    # Case B: pre-close is real content; keep it, drop close.
-                    pre_close = list(generated_ids[:close_idx])
-                    out_py.output_ids = torch.tensor(pre_close, dtype=torch.int32)
-                    phase2_pending.append(go)
-                    for item in _flush_phase2_pending():
-                        yield item
-                    phase2_pending = []
-                    phase2_seen_close = True
-                else:
-                    # Ambiguous: close split across chunks. Default to Case A
-                    # (drop pending + this chunk's pre-close); next chunk's
-                    # content will stream as content normally.
-                    phase2_pending = []
-                    phase2_seen_close = True
     except FtRuntimeException as e:
-        if e.exception_type == ExceptionType.GENERATE_TIMEOUT:
-            logging.warning("[DashScGrpc] [%s] generate timeout: %s", tag, e)
-            response = build_finish_reason_done_response(
-                str(request.id),
-                request.model_name,
-                FINISH_REASON_STOP_TIMEOUT,
+        ft_finish_reason = _FT_FINISH_REASON_MAP.get(e.exception_type)
+        if ft_finish_reason is not None:
+            log_fn = (
+                logging.info
+                if e.exception_type == ExceptionType.CANCELLED_ERROR
+                else logging.warning
             )
-            stats = (
-                0,
-                True,
-                FINISH_REASON_STOP_TIMEOUT,
-                len(input_ids_list),
-                0,
-                (),
-            )
-            yield (response, stats) if yield_access_stats else response
-        elif e.exception_type in (
-            ExceptionType.ERROR_INPUT_FORMAT_ERROR,
-            ExceptionType.NO_PROMPT_ERROR,
-            ExceptionType.EMPTY_PROMPT_ERROR,
-            ExceptionType.INVALID_PARAMS,
-        ):
-            logging.warning("[DashScGrpc] [%s] parameter error: %s", tag, e)
-            response = build_finish_reason_done_response(
-                str(request.id),
-                request.model_name,
-                FINISH_REASON_STOP_ENGINE_PARAM,
-            )
-            stats = (
-                0,
-                True,
-                FINISH_REASON_STOP_ENGINE_PARAM,
-                len(input_ids_list),
-                0,
-                (),
-            )
-            yield (response, stats) if yield_access_stats else response
-        elif e.exception_type == ExceptionType.CANCELLED_ERROR:
-            logging.info("[DashScGrpc] [%s] engine cancelled: %s", tag, e)
-            response = build_finish_reason_done_response(
-                str(request.id),
-                request.model_name,
-                FINISH_REASON_ABORT,
-            )
-            stats = (0, True, FINISH_REASON_ABORT, len(input_ids_list), 0, ())
-            yield (response, stats) if yield_access_stats else response
+            log_fn("[DashScGrpc] [%s] %s: %s", tag, _FT_LOG_LABELS[e.exception_type], e)
+            yield _yield(emitter.finish_reason_done(ft_finish_reason))
         else:
             _set_access_backend_error_code(access_agg, e)
             logging.exception("[DashScGrpc] [%s] engine error: %s", tag, e)
-            response = predict_v2_pb2.ModelStreamInferResponse(
-                error_message=f"{type(e).__name__}: {e}"
-            )
-            stats = (0, None, None, len(input_ids_list), 0, ())
-            yield (response, stats) if yield_access_stats else response
+            yield _yield(emitter.error(f"{type(e).__name__}: {e}"))
     except Exception as e:
         logging.exception("[DashScGrpc] [%s] enqueue failed: %s", tag, e)
         # Prefix with exception class name so status.classify_error_message
         # maps it to a bounded error_code tag (e.g. BACKEND_RuntimeError).
-        response = predict_v2_pb2.ModelStreamInferResponse(
-            error_message=f"{type(e).__name__}: {e}"
-        )
-        stats = (0, None, None, len(input_ids_list), 0, ())
-        yield (response, stats) if yield_access_stats else response
+        yield _yield(emitter.error(f"{type(e).__name__}: {e}"))
 
 
 # ----------------------------------------------------------------------------
@@ -1191,9 +646,9 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         )
         self._tokenizer = tokenizer
         self._generate_env_config = generate_env_config
-        # Empty runtime is a safe default — phase-2 disabled, all dashllm limit
-        # params null. Production callers (``DashScApp``) pre-build via
-        # ``build_think_runtime`` so the per-request hot path is allocation-free.
+        # Empty runtime is a safe default — all dashllm limit params null.
+        # Production callers (``DashScApp``) pre-build via ``build_think_runtime``
+        # so the per-request hot path is allocation-free.
         self._think_runtime = (
             think_runtime if think_runtime is not None else _ThinkRuntime()
         )
@@ -1413,7 +868,6 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                         tokenizer=self._tokenizer,
                         generate_env_config=self._generate_env_config,
                         think_runtime=self._think_runtime,
-                        phase2_request_id_factory=self._next_rtp_llm_request_id,
                         access_agg=record,
                         yield_access_stats=True,
                     ):
@@ -1458,3 +912,38 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                 server_id=self._server_id,
                 status=record.status,
             )
+
+    # ------------------------------------------------------------------
+    # Lightweight Triton/KServe v2 health + discovery RPCs.
+    #
+    # These do not touch the inference data plane: ServerLive always reports
+    # True (process is up), ServerReady / ModelReady mirror whether a backend
+    # visitor has been wired in (fake mode -> still True so smoke clients can
+    # probe a standalone server). Metadata RPCs return the static protocol
+    # labels DashSc advertises (input/output schemas are not exposed because
+    # the request shape is dash-sc specific, not Triton-tensor specific).
+    # ------------------------------------------------------------------
+    async def ServerLive(self, request, context):
+        return predict_v2_pb2.ServerLiveResponse(live=True)
+
+    async def ServerReady(self, request, context):
+        return predict_v2_pb2.ServerReadyResponse(ready=True)
+
+    async def ModelReady(self, request, context):
+        return predict_v2_pb2.ModelReadyResponse(ready=True)
+
+    async def ServerMetadata(self, request, context):
+        return predict_v2_pb2.ServerMetadataResponse(
+            name=_SERVER_NAME,
+            version=_SERVER_VERSION,
+            extensions=[],
+        )
+
+    async def ModelMetadata(self, request, context):
+        return predict_v2_pb2.ModelMetadataResponse(
+            name=request.name or _SERVER_NAME,
+            versions=[_MODEL_VERSION],
+            platform=_MODEL_PLATFORM,
+            inputs=[],
+            outputs=[],
+        )

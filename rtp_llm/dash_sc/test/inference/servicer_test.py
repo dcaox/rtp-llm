@@ -1,10 +1,9 @@
 """Unit tests for ``rtp_llm.dash_sc.inference.servicer`` (grpc.aio).
 
-Covers:
-- ``iter_real_model_stream_infer``: success, empty-stream fallback, exception propagation.
-- ``DashScInferenceServicer.ModelStreamInfer``: fake mode, real mode,
-  missing input_ids, request_id snowflake scheme alignment with HTTP
-  ``generate_request_id``.
+Covers ``iter_real_model_stream_infer`` and ``DashScInferenceServicer.ModelStreamInfer``
+end-to-end. Pure parameter-parsing assertions live in ``codec_test.py``; this
+file only keeps integration cases that exercise the backend bridge,
+error-frame plumbing, request_id snowflake scheme, and stream lifecycle.
 """
 
 from __future__ import annotations
@@ -28,165 +27,27 @@ from rtp_llm.dash_sc.inference.servicer import (
     iter_real_model_stream_infer,
 )
 from rtp_llm.dash_sc.proto import predict_v2_pb2
+from rtp_llm.dash_sc.test.support.asserts import (
+    _assert_parameter_error_response,
+    _finish_reason,
+)
+from rtp_llm.dash_sc.test.support.dsv4 import (
+    _GenerateEnvCfg,
+    _dsv4_tokenizer,
+    _gen_ids,
+)
+from rtp_llm.dash_sc.test.support.fakes import (
+    _drain,
+    _FakeAsyncStream,
+    _FakeVisitor,
+    _MultiStreamVisitor,
+)
+from rtp_llm.dash_sc.test.support.proto import (
+    _add_input_tensor,
+    _unpack_int32_le,
+)
 from rtp_llm.ops import RoleType
 from rtp_llm.utils.base_model_datatypes import AuxInfo, GenerateOutput, GenerateOutputs
-
-
-def _add_input_tensor(
-    req: predict_v2_pb2.ModelInferRequest,
-    name: str,
-    datatype: str,
-    shape: list[int],
-    raw: bytes,
-) -> None:
-    inp = req.inputs.add()
-    inp.name = name
-    inp.datatype = datatype
-    inp.shape[:] = shape
-    req.raw_input_contents.append(raw)
-
-
-def _unpack_int32_le(raw: bytes) -> list[int]:
-    return list(struct.unpack("<%di" % (len(raw) // 4), raw))
-
-
-class _FakeAsyncStream:
-    """Simple async iterator over a fixed chunk list, with optional error injection."""
-
-    def __init__(self, chunks, raise_after: int | None = None):
-        self._chunks = list(chunks)
-        self._raise_after = raise_after
-        self._emitted = 0
-        self.aclose_called = False
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if self._raise_after is not None and self._emitted >= self._raise_after:
-            raise RuntimeError("backend down")
-        if self._emitted >= len(self._chunks):
-            raise StopAsyncIteration
-        item = self._chunks[self._emitted]
-        self._emitted += 1
-        return item
-
-    async def aclose(self):
-        self.aclose_called = True
-
-
-class _FakeVisitor:
-    """Async ``enqueue`` that returns a prebuilt ``_FakeAsyncStream``."""
-
-    def __init__(self, stream: _FakeAsyncStream):
-        self._stream = stream
-        self.enqueue_called = 0
-        self.last_generate_input = None
-        self.generate_inputs = []
-
-    async def enqueue(self, _generate_input):
-        self.enqueue_called += 1
-        self.last_generate_input = _generate_input
-        self.generate_inputs.append(_generate_input)
-        return self._stream
-
-
-class _MultiStreamVisitor:
-    """Async ``enqueue`` that returns one stream per call."""
-
-    def __init__(self, streams):
-        self._streams = list(streams)
-        self.enqueue_called = 0
-        self.last_generate_input = None
-        self.generate_inputs = []
-
-    async def enqueue(self, generate_input):
-        self.enqueue_called += 1
-        self.last_generate_input = generate_input
-        self.generate_inputs.append(generate_input)
-        return self._streams[self.enqueue_called - 1]
-
-
-class _FakeTokenizer:
-    eos_token_id = 2
-    vocab_size = 200000
-
-    def __init__(self, mapping: dict[str, list[int]]):
-        self._mapping = mapping
-        self.encode_calls: list[tuple[str, bool]] = []
-
-    def encode(self, text, add_special_tokens=True):
-        self.encode_calls.append((text, add_special_tokens))
-        return list(self._mapping[text])
-
-
-class _GenerateEnvCfg:
-    think_mode = 1
-    think_end_token_id = -1
-    think_start_tag = "<think>\n"
-    think_end_tag = "</think>\n\n"
-
-
-def _dsv4_tokenizer() -> _FakeTokenizer:
-    return _FakeTokenizer(
-        {
-            "<think>\n": [128821, 198],
-            "</think>\n\n": [128822, 271],
-            "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-            "</think>": [128822],
-        }
-    )
-
-
-async def _drain(aiter):
-    return [x async for x in aiter]
-
-
-def _gen_ids(chunk) -> list[int]:
-    infer = chunk.infer_response
-    for i, out in enumerate(infer.outputs):
-        if out.name == "generated_ids":
-            shape = list(out.shape)
-            declared_len = shape[-1] if shape else 0
-            if declared_len <= 0:
-                return []
-            return _unpack_int32_le(infer.raw_output_contents[i])
-    return []
-
-
-def _finish_reason(chunk) -> int | None:
-    infer = chunk.infer_response
-    for i, out in enumerate(infer.outputs):
-        if out.name == "finish_reason":
-            return int(struct.unpack("<q", infer.raw_output_contents[i])[0])
-    return None
-
-
-def _assert_parameter_error_response(
-    testcase, resp, expected_message_part: str
-) -> None:
-    testcase.assertFalse(resp.error_message)
-    infer = resp.infer_response
-    testcase.assertEqual(infer.parameters["status_code"].int64_param, 400)
-    testcase.assertEqual(
-        infer.parameters["status_name"].string_param,
-        "InvalidParameter",
-    )
-    testcase.assertIn(
-        expected_message_part,
-        infer.parameters["status_message"].string_param,
-    )
-    payload = json.loads(infer.parameters["__messages__"].string_param)
-    header = payload["header"]
-    testcase.assertEqual(header["status_code"], 400)
-    testcase.assertEqual(header["status_name"], "InvalidParameter")
-    testcase.assertEqual(
-        header["status_message"],
-        infer.parameters["status_message"].string_param,
-    )
-    testcase.assertTrue(header["finished"])
-    testcase.assertEqual(_finish_reason(resp), 1000)
-    testcase.assertEqual(_gen_ids(resp), [])
 
 
 class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
@@ -391,20 +252,13 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         visitor = _FakeVisitor(
             _FakeAsyncStream([GenerateOutputs(generate_outputs=[out])])
         )
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
+        tok = _dsv4_tokenizer()
         env_cfg = _GenerateEnvCfg()
         servicer = DashScInferenceServicer(
             backend_visitor=visitor,
             tokenizer=tok,
             generate_env_config=env_cfg,
-            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+            think_runtime=build_think_runtime(tok, env_cfg),
         )
 
         chunks = await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
@@ -442,7 +296,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
             backend_visitor=visitor,
             tokenizer=tok,
             generate_env_config=env_cfg,
-            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+            think_runtime=build_think_runtime(tok, env_cfg),
         )
         context = MagicMock()
         context.invocation_metadata.return_value = ()
@@ -478,7 +332,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                     rtp_llm_request_id=1,
                     tokenizer=tok,
                     generate_env_config=env_cfg,
-                    think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+                    think_runtime=build_think_runtime(tok, env_cfg),
                 )
             )
 
@@ -488,7 +342,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gc.begin_think_token_ids, [128821, 198])
         self.assertEqual(gc.end_think_token_ids, [128822, 271])
 
-    async def test_deepseek_v4_multi_think_uses_first_close_only(self) -> None:
+    async def test_multi_think_uses_first_close_only(self) -> None:
         req = self._minimal_request()
         chunks_proto = []
         for ids, finished in (
@@ -502,15 +356,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
             )
             chunks_proto.append(GenerateOutputs(generate_outputs=[out]))
         visitor = _FakeVisitor(_FakeAsyncStream(chunks_proto))
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
+        tok = _dsv4_tokenizer()
         env_cfg = _GenerateEnvCfg()
         chunks = await _drain(
             iter_real_model_stream_infer(
@@ -522,7 +368,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                 rtp_llm_request_id=1,
                 tokenizer=tok,
                 generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "qwen2"),
+                think_runtime=build_think_runtime(tok, env_cfg),
             )
         )
 
@@ -537,818 +383,6 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
             chunks[1].infer_response.parameters["generate_think_token_num"].int64_param,
             2,
         )
-
-    async def test_deepseek_v4_token1_forces_empty_think_phase2_prompt(self) -> None:
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 11, 1, 99], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        phase2 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([20, 21, 22], dtype=torch.int32),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-
-        class _RoutingVisitor(_MultiStreamVisitor):
-            async def enqueue(self, generate_input):
-                if self.enqueue_called == 0:
-                    generate_input.generate_config.role_addrs = [
-                        RoleAddr(
-                            role=RoleType.PREFILL,
-                            ip="127.0.0.1",
-                            http_port=8080,
-                            grpc_port=8081,
-                        )
-                    ]
-                return await super().enqueue(generate_input)
-
-        visitor = _RoutingVisitor(
-            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
-        )
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
-        env_cfg = _GenerateEnvCfg()
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(
-                    response_format=json.dumps({"type": "json_object"}),
-                ),
-                OtherParams(enable_thinking=True),
-                visitor,
-                rtp_llm_request_id=100,
-                echo_prefix_ids=[128821, 198],
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        self.assertEqual(visitor.enqueue_called, 2)
-        self.assertEqual(visitor.generate_inputs[0].request_id, 100)
-        self.assertEqual(visitor.generate_inputs[1].request_id, 200)
-        self.assertTrue(visitor.generate_inputs[0].generate_config.in_think_mode)
-        self.assertEqual(
-            visitor.generate_inputs[0].generate_config.begin_think_token_ids,
-            [128821, 198],
-        )
-        self.assertEqual(
-            visitor.generate_inputs[0].generate_config.end_think_token_ids,
-            [128822, 271],
-        )
-        self.assertEqual(_gen_ids(chunks[0]), [128821, 10, 11])
-        self.assertEqual(_gen_ids(chunks[1]), [128822, 271])
-        self.assertEqual(_gen_ids(chunks[2]), [20, 21, 22])
-        self.assertEqual(chunks[2].infer_response.id, "trace-real-2")
-        # phase-2 trace_id mirrors phase-1 (no -2 suffix) so dashscope log search
-        # finds both halves under a single trace.
-        self.assertEqual(
-            visitor.generate_inputs[1].generate_config.trace_id, "trace-real"
-        )
-        phase2_input_ids = visitor.generate_inputs[1].token_ids.cpu().int().tolist()
-        self.assertEqual(phase2_input_ids, [7, 8, 128821, 271, 128822, 271])
-        self.assertEqual(
-            json.loads(visitor.generate_inputs[0].generate_config.response_format),
-            {"type": "json_object"},
-        )
-        self.assertEqual(
-            json.loads(visitor.generate_inputs[1].generate_config.response_format),
-            {"type": "json_object"},
-        )
-        self.assertFalse(visitor.generate_inputs[1].generate_config.in_think_mode)
-        self.assertEqual(len(visitor.generate_inputs[0].generate_config.role_addrs), 1)
-        self.assertEqual(visitor.generate_inputs[1].generate_config.role_addrs, [])
-        self.assertNotIn(10, phase2_input_ids)
-        self.assertNotIn(11, phase2_input_ids)
-        self.assertEqual(
-            chunks[1].infer_response.parameters["generate_think_token_num"].int64_param,
-            3,
-        )
-
-    async def test_phase2_finished_at_max_new_tokens_reports_length(self) -> None:
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 1], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        phase2 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([20, 21], dtype=torch.int32),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor(
-            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
-        )
-        tok = _dsv4_tokenizer()
-        env_cfg = _GenerateEnvCfg()
-
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(
-                    max_new_tokens=2,
-                    max_new_tokens_from_completion_alias=True,
-                ),
-                OtherParams(max_new_think_tokens=10),
-                visitor,
-                rtp_llm_request_id=100,
-                echo_prefix_ids=[128821, 198],
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        phase2_chunks = [c for c in chunks if c.infer_response.id.endswith("-2")]
-        self.assertEqual(visitor.generate_inputs[0].generate_config.max_new_tokens, 2)
-        self.assertEqual(visitor.generate_inputs[1].generate_config.max_new_tokens, 2)
-        self.assertEqual(len(phase2_chunks), 1)
-        self.assertEqual(_gen_ids(phase2_chunks[0]), [20, 21])
-        self.assertEqual(_finish_reason(phase2_chunks[0]), 1)
-
-    async def test_phase2_completion_alias_respects_max_tokens_total_cap(
-        self,
-    ) -> None:
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor(
-                        list(range(10, 20)) + [1], dtype=torch.int32
-                    ),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=2, reuse_len=0),
-                )
-            ]
-        )
-        phase2 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([20], dtype=torch.int32),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor(
-            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
-        )
-        tok = _dsv4_tokenizer()
-        env_cfg = _GenerateEnvCfg()
-
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [1, 2],
-                SamplingParams(
-                    max_new_tokens=100,
-                    max_new_tokens_from_completion_alias=True,
-                    max_total_tokens=105,
-                ),
-                OtherParams(max_new_think_tokens=10),
-                visitor,
-                rtp_llm_request_id=100,
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        self.assertEqual(visitor.generate_inputs[0].generate_config.max_new_tokens, 100)
-        self.assertEqual(visitor.generate_inputs[1].generate_config.max_new_tokens, 95)
-        self.assertEqual(
-            chunks[1].infer_response.parameters["generate_think_token_num"].int64_param,
-            10,
-        )
-
-    async def test_phase2_completion_alias_budget_zero_does_not_enqueue_phase2(
-        self,
-    ) -> None:
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 11, 12, 1], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=2, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor([_FakeAsyncStream([phase1])])
-        tok = _dsv4_tokenizer()
-        env_cfg = _GenerateEnvCfg()
-
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [1, 2],
-                SamplingParams(
-                    max_new_tokens=3,
-                    max_new_tokens_from_completion_alias=True,
-                    max_total_tokens=3,
-                ),
-                OtherParams(max_new_think_tokens=10),
-                visitor,
-                rtp_llm_request_id=100,
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        self.assertEqual(visitor.enqueue_called, 1)
-        self.assertFalse(any(c.error_message for c in chunks))
-        self.assertEqual(_gen_ids(chunks[-1]), [128822, 271])
-        self.assertEqual(_finish_reason(chunks[-1]), 1)
-
-    async def test_token1_phase2_closes_phase1_stream_before_phase2_enqueue(
-        self,
-    ) -> None:
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 1], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        phase2 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([20], dtype=torch.int32),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        phase1_stream = _FakeAsyncStream([phase1])
-        visitor = _MultiStreamVisitor([phase1_stream, _FakeAsyncStream([phase2])])
-        tok = _dsv4_tokenizer()
-        env_cfg = _GenerateEnvCfg()
-
-        await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(),
-                OtherParams(enable_thinking=True),
-                visitor,
-                rtp_llm_request_id=100,
-                echo_prefix_ids=[128821, 198],
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        self.assertEqual(visitor.enqueue_called, 2)
-        self.assertTrue(phase1_stream.aclose_called)
-
-    async def test_request_disable_thinking_prevents_token1_phase2(self) -> None:
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 11, 1, 99], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _FakeVisitor(_FakeAsyncStream([phase1]))
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
-        env_cfg = _GenerateEnvCfg()
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(),
-                OtherParams(enable_thinking=False, max_new_think_tokens=0),
-                visitor,
-                rtp_llm_request_id=100,
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        self.assertEqual(visitor.enqueue_called, 1)
-        self.assertEqual(len(chunks), 1)
-        self.assertEqual(_gen_ids(chunks[0]), [10, 11, 1, 99])
-        self.assertNotEqual(chunks[0].infer_response.id, "trace-real-2")
-        cfg = visitor.generate_inputs[0].generate_config
-        self.assertFalse(cfg.in_think_mode)
-        self.assertEqual(cfg.max_thinking_tokens, 0)
-        self.assertEqual(cfg.begin_think_token_ids, [128821, 198])
-        self.assertEqual(cfg.end_think_token_ids, [128822, 271])
-        self.assertNotIn("max_new_think_tokens", chunks[0].infer_response.parameters)
-        self.assertNotIn(
-            "generate_think_token_num", chunks[0].infer_response.parameters
-        )
-
-    async def test_deepseek_v4_token1_before_close_wins_within_chunk(self) -> None:
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 1, 128822, 99], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        phase2 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([20], dtype=torch.int32),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor(
-            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
-        )
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
-        env_cfg = _GenerateEnvCfg()
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(),
-                OtherParams(enable_thinking=True),
-                visitor,
-                rtp_llm_request_id=100,
-                echo_prefix_ids=[128821, 198],
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        self.assertEqual(visitor.enqueue_called, 2)
-        self.assertEqual(_gen_ids(chunks[0]), [128821, 10])
-        self.assertEqual(_gen_ids(chunks[1]), [128822, 271])
-        self.assertEqual(_gen_ids(chunks[2]), [20])
-        self.assertEqual(
-            chunks[1].infer_response.parameters["generate_think_token_num"].int64_param,
-            2,
-        )
-
-    async def test_terminate_token_id_disabled_keeps_token_in_stream(self) -> None:
-        """``terminate_token_id=None`` disables the in-stream "stop thinking"
-        branch: token id 1 is emitted as a regular content token, with no
-        truncation and no phase-2 enqueue. (No ``</think>`` in the stream so the
-        regular close-driven phase-2 path also stays dormant.)"""
-        req = self._minimal_request()
-        out = GenerateOutput(
-            output_ids=torch.tensor([10, 1, 11], dtype=torch.int32),
-            finished=True,
-            aux_info=AuxInfo(input_len=2, reuse_len=0),
-        )
-        visitor = _FakeVisitor(
-            _FakeAsyncStream([GenerateOutputs(generate_outputs=[out])])
-        )
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
-        env_cfg = _GenerateEnvCfg()
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [1, 2],
-                SamplingParams(),
-                OtherParams(),
-                visitor,
-                rtp_llm_request_id=1,
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(
-                    tok, env_cfg, "deepseek_v4", terminate_token_id=None
-                ),
-            )
-        )
-
-        self.assertEqual(visitor.enqueue_called, 1)
-        self.assertEqual(_gen_ids(chunks[0]), [10, 1, 11])
-
-    async def test_terminate_token_id_configurable_value(self) -> None:
-        """A non-default ``terminate_token_id`` (here 42) drives the same
-        truncation + phase-2 prompt rewrite that token id 1 does by default."""
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 11, 42, 99], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        phase2 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([20], dtype=torch.int32),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor(
-            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
-        )
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
-        env_cfg = _GenerateEnvCfg()
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(),
-                OtherParams(enable_thinking=True),
-                visitor,
-                rtp_llm_request_id=100,
-                echo_prefix_ids=[128821, 198],
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(
-                    tok, env_cfg, "deepseek_v4", terminate_token_id=42
-                ),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        self.assertEqual(visitor.enqueue_called, 2)
-        self.assertEqual(_gen_ids(chunks[0]), [128821, 10, 11])
-        self.assertEqual(_gen_ids(chunks[1]), [128822, 271])
-        self.assertEqual(_gen_ids(chunks[2]), [20])
-        self.assertNotIn(42, visitor.generate_inputs[1].token_ids.cpu().int().tolist())
-
-    async def test_natural_finish_without_close_does_not_trigger_phase2(self) -> None:
-        """Phase-1 finishes naturally without ``</think>`` or terminate_token —
-        the model dumped the answer entirely into reasoning. After the
-        DashLLM-alignment change, phase-2 is NO LONGER fired in this case;
-        only the terminate-token-id (DSV4 token 1) abort path enters phase-2.
-        The whole phase-1 output is streamed as reasoning content.
-        """
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 11, 12], dtype=torch.int32),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=3, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor([_FakeAsyncStream([phase1])])
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
-        env_cfg = _GenerateEnvCfg()
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(),
-                OtherParams(enable_thinking=True),
-                visitor,
-                rtp_llm_request_id=100,
-                echo_prefix_ids=[128821, 198],
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        # Single phase-1 enqueue; no second request.
-        self.assertEqual(visitor.enqueue_called, 1)
-        # Whole phase-1 output streamed as reasoning, no phase-2 chunk follows.
-        self.assertEqual(_gen_ids(chunks[0]), [128821, 10, 11, 12])
-        for chunk in chunks:
-            self.assertNotEqual(chunk.infer_response.id, "trace-real-2")
-
-    async def test_dsv4_natural_close_does_not_trigger_phase2(self) -> None:
-        """DSV4 phase-1 with a normal ``</think>`` close emits content in the
-        same stream — phase-2 MUST NOT fire. Mirrors DashLLM ``_think.py``
-        line 622-628: natural close only updates ``generate_think_token_num``.
-        """
-        req = self._minimal_request()
-        # Stream: think tokens, ``</think>\n\n`` (128822, 271), then answer.
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor(
-                        [10, 11, 128822, 271, 200, 201],
-                        dtype=torch.int32,
-                    ),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=3, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor([_FakeAsyncStream([phase1])])
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
-        env_cfg = _GenerateEnvCfg()
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(),
-                OtherParams(enable_thinking=True),
-                visitor,
-                rtp_llm_request_id=100,
-                echo_prefix_ids=[128821, 198],
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        # Exactly one enqueue: phase-1 only, no phase-2 follow-up.
-        self.assertEqual(visitor.enqueue_called, 1)
-        for chunk in chunks:
-            # Phase-2 chunks would carry the ``-2`` suffix on infer_response.id.
-            self.assertNotEqual(chunk.infer_response.id, "trace-real-2")
-
-    async def test_dsv4_token1_phase2_reports_metric_once(self) -> None:
-        """Phase-2 entry MUST fan out exactly one increment of the DSV4 phase-2
-        metric — guarded by ``phase2_triggered`` so the rate matches
-        "requests with a think-abort", not "abort tokens seen"."""
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 11, 1, 99], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=3, reuse_len=0),
-                )
-            ]
-        )
-        phase2 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([20, 21], dtype=torch.int32),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=8, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor(
-            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
-        )
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-        env_cfg = _GenerateEnvCfg()
-
-        with patch("rtp_llm.dash_sc.inference.servicer.kmonitor.report") as mock_report:
-            await _drain(
-                iter_real_model_stream_infer(
-                    req,
-                    [7, 8, 128821],
-                    SamplingParams(),
-                    OtherParams(enable_thinking=True),
-                    visitor,
-                    rtp_llm_request_id=100,
-                    echo_prefix_ids=[128821, 198],
-                    tokenizer=tok,
-                    generate_env_config=env_cfg,
-                    think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                    phase2_request_id_factory=lambda: 200,
-                )
-            )
-
-        from rtp_llm.metrics import AccMetrics
-
-        phase2_calls = [
-            call_args
-            for call_args in mock_report.call_args_list
-            if call_args.args
-            and call_args.args[0] is AccMetrics.DASH_SC_DSV4_PHASE2_QPS_METRIC
-        ]
-        self.assertEqual(len(phase2_calls), 1)
-        _metric, value, tags = phase2_calls[0].args
-        self.assertEqual(value, 1)
-        self.assertEqual(tags["protocol"], "dash_sc_grpc")
-
-    async def test_phase2_strips_leading_thinking_then_close(self) -> None:
-        """Phase-2 model occasionally emits accidental thinking followed by
-        ``</think>`` before the real answer. The leading reasoning + close
-        sequence must be stripped so only post-close tokens reach the client."""
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 11, 1, 99], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        phase2_a = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([55, 56], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        phase2_b = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([128822, 271, 20, 21], dtype=torch.int32),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor(
-            [
-                _FakeAsyncStream([phase1]),
-                _FakeAsyncStream([phase2_a, phase2_b]),
-            ]
-        )
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
-        env_cfg = _GenerateEnvCfg()
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(),
-                OtherParams(enable_thinking=True),
-                visitor,
-                rtp_llm_request_id=100,
-                echo_prefix_ids=[128821, 198],
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        # Phase-1 emits two chunks (truncated content then synthesised eos).
-        # Phase-2 sees [55, 56] (accidental thinking, buffered then dropped),
-        # then [128822, 271, 20, 21] (close + tail content). Client only sees
-        # [20, 21] from phase-2.
-        phase2_chunks = [c for c in chunks if c.infer_response.id.endswith("-2")]
-        self.assertEqual(len(phase2_chunks), 1)
-        self.assertEqual(_gen_ids(phase2_chunks[0]), [20, 21])
-
-    async def test_phase2_strips_trailing_eos_artifact(self) -> None:
-        """Phase-2 ends with a structural ``</think>\\n\\n`` closing-tag
-        artifact mirroring the empty-think prompt body. That trailing
-        sequence must not leak into ``content``."""
-        req = self._minimal_request()
-        phase1 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor([10, 1], dtype=torch.int32),
-                    finished=False,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        phase2 = GenerateOutputs(
-            generate_outputs=[
-                GenerateOutput(
-                    output_ids=torch.tensor(
-                        [30, 31, 32, 128822, 271], dtype=torch.int32
-                    ),
-                    finished=True,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
-                )
-            ]
-        )
-        visitor = _MultiStreamVisitor(
-            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
-        )
-        tok = _FakeTokenizer(
-            {
-                "<think>\n": [128821, 198],
-                "</think>\n\n": [128822, 271],
-                "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-                "</think>": [128822],
-            }
-        )
-
-        env_cfg = _GenerateEnvCfg()
-        chunks = await _drain(
-            iter_real_model_stream_infer(
-                req,
-                [7, 8, 128821],
-                SamplingParams(),
-                OtherParams(enable_thinking=True),
-                visitor,
-                rtp_llm_request_id=100,
-                echo_prefix_ids=[128821, 198],
-                tokenizer=tok,
-                generate_env_config=env_cfg,
-                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-                phase2_request_id_factory=lambda: 200,
-            )
-        )
-
-        phase2_chunks = [c for c in chunks if c.infer_response.id.endswith("-2")]
-        self.assertEqual(len(phase2_chunks), 1)
-        # Trailing [128822, 271] is stripped; only the real answer ids survive.
-        self.assertEqual(_gen_ids(phase2_chunks[0]), [30, 31, 32])
 
 
 class IterRealModelStreamInferEchoTest(unittest.IsolatedAsyncioTestCase):
@@ -1433,8 +467,7 @@ class IterRealModelStreamInferEchoTest(unittest.IsolatedAsyncioTestCase):
 
 
 class IterRealModelStreamInferStopWordsTest(unittest.IsolatedAsyncioTestCase):
-    """``extra_stop_word_ids`` injection (renderer + env extras the dash-sc path
-    misses because pre-tokenized input bypasses the OpenAI endpoint)."""
+    """``extra_stop_word_ids`` injection (pre-tokenized path bypasses OpenAI endpoint)."""
 
     def _req(self) -> predict_v2_pb2.ModelInferRequest:
         req = predict_v2_pb2.ModelInferRequest()
@@ -1476,10 +509,7 @@ class IterRealModelStreamInferStopWordsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn([154829], sw)
 
     async def test_dedup_against_request_stop_words(self) -> None:
-        """When the request carries a stop_word that's also in extras, the
-        merged list keeps a single entry. (Extras themselves are pre-deduped
-        at startup by ``_derive_stop_word_ids_list``, so the hot path only
-        dedups extras-vs-request, not extras-vs-extras.)"""
+        """Request stop_word overlapping with extras merges to a single entry."""
         captured: list = []
 
         class _CaptureVisitor:
@@ -1555,8 +585,7 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_unpack_int32_le(by_name["generated_ids"]), [142])
 
     async def test_access_log_records_input_and_generated_ids(self) -> None:
-        # Frontend struct path: the emitted access line carries the real token
-        # ids, proving they travel servicer -> capture -> emit end to end.
+        # Frontend struct path: token ids reach the emitted access line.
         out = GenerateOutput(
             output_ids=torch.tensor([9], dtype=torch.int32),
             finished=True,
@@ -1666,9 +695,7 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_access_log_emitted_before_rpc_done_metric(self) -> None:
-        # 铁律: log first, metrics second — a kmonitor hiccup in report_frontend_rpc_done
-        # must never delay or drop the access line, so the finally block must
-        # call emit_access_log strictly before report_frontend_rpc_done.
+        # log first, metrics second — kmonitor hiccup must not delay/drop the access line.
         servicer = DashScInferenceServicer(backend_visitor=None)
         order = MagicMock()
         with patch(
@@ -1759,25 +786,6 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(responses), 1)
         _assert_parameter_error_response(self, responses[0], "max_new_tokens")
 
-    async def test_bad_structural_tag_shape_returns_parameter_error(
-        self,
-    ) -> None:
-        tag = {}
-        visitor = _FakeVisitor(_FakeAsyncStream([]))
-        servicer = DashScInferenceServicer(backend_visitor=visitor)
-        req = self._valid_infer_request()
-        req.parameters["tool_call_structural_tag"].string_param = json.dumps(
-            [tag], ensure_ascii=False
-        )
-
-        responses = await _drain(
-            servicer.ModelStreamInfer(_areq_iter([req]), MagicMock())
-        )
-
-        self.assertEqual(visitor.enqueue_called, 0)
-        self.assertEqual(len(responses), 1)
-        _assert_parameter_error_response(self, responses[0], "tool_call_structural_tag")
-
     async def test_parser_type_error_is_not_masked_as_parameter_error(
         self,
     ) -> None:
@@ -1813,89 +821,6 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(responses), 1)
         _assert_parameter_error_response(self, responses[0], "bad parameter")
 
-    async def test_openai_compat_max_new_tokens_negative_uses_default(
-        self,
-    ) -> None:
-        out = GenerateOutput(
-            output_ids=torch.tensor([9], dtype=torch.int32),
-            finished=True,
-            aux_info=AuxInfo(input_len=1, reuse_len=0),
-        )
-        visitor = _FakeVisitor(
-            _FakeAsyncStream([GenerateOutputs(generate_outputs=[out])])
-        )
-        servicer = DashScInferenceServicer(backend_visitor=visitor)
-        req = self._valid_infer_request()
-        req.parameters["ds_header_attributes"].string_param = json.dumps(
-            {"x-envoy-original-path": "/compatible-mode/v1/chat/completions"}
-        )
-        _add_input_tensor(req, "max_new_tokens", "INT32", [1], struct.pack("<i", -1))
-
-        responses = await _drain(
-            servicer.ModelStreamInfer(_areq_iter([req]), MagicMock())
-        )
-
-        self.assertEqual(visitor.enqueue_called, 1)
-        self.assertEqual(len(responses), 1)
-        self.assertEqual(
-            visitor.last_generate_input.generate_config.max_new_tokens,
-            32000,
-        )
-
-    async def test_max_completion_tokens_non_positive_rejected_before_enqueue(
-        self,
-    ) -> None:
-        """max_completion_tokens<=0 is a request error, not an engine abort."""
-        for value in (-1, 0):
-            with self.subTest(value=value):
-                visitor = _FakeVisitor(_FakeAsyncStream([]))
-                servicer = DashScInferenceServicer(backend_visitor=visitor)
-                req = self._valid_infer_request()
-                req.parameters["max_completion_tokens"].int64_param = value
-
-                responses = await _drain(
-                    servicer.ModelStreamInfer(_areq_iter([req]), MagicMock())
-                )
-
-                self.assertEqual(visitor.enqueue_called, 0)
-                self.assertEqual(len(responses), 1)
-                _assert_parameter_error_response(
-                    self, responses[0], "max_completion_tokens"
-                )
-
-    async def test_max_completion_tokens_non_positive_rejected_before_legacy_aliases(
-        self,
-    ) -> None:
-        for value in (-1, 0):
-            with self.subTest(value=value):
-                visitor = _FakeVisitor(_FakeAsyncStream([]))
-                servicer = DashScInferenceServicer(backend_visitor=visitor)
-                req = self._valid_infer_request()
-                _add_input_tensor(
-                    req,
-                    "max_completion_tokens",
-                    "INT32",
-                    [1],
-                    struct.pack("<i", value),
-                )
-                _add_input_tensor(
-                    req,
-                    "max_new_tokens",
-                    "INT32",
-                    [1],
-                    struct.pack("<i", -1),
-                )
-
-                responses = await _drain(
-                    servicer.ModelStreamInfer(_areq_iter([req]), MagicMock())
-                )
-
-                self.assertEqual(visitor.enqueue_called, 0)
-                self.assertEqual(len(responses), 1)
-                _assert_parameter_error_response(
-                    self, responses[0], "max_completion_tokens"
-                )
-
     async def test_dash_generation_without_enable_thinking_disables_env_thinking(
         self,
     ) -> None:
@@ -1913,7 +838,7 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
             backend_visitor=visitor,
             tokenizer=tok,
             generate_env_config=env_cfg,
-            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+            think_runtime=build_think_runtime(tok, env_cfg),
         )
         req = self._valid_infer_request()
         req.parameters["max_new_tokens"].int64_param = 3
@@ -1947,7 +872,7 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
             backend_visitor=visitor,
             tokenizer=tok,
             generate_env_config=env_cfg,
-            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+            think_runtime=build_think_runtime(tok, env_cfg),
         )
         req = self._valid_infer_request()
         req.parameters["enable_thinking"].bool_param = True
@@ -1958,104 +883,6 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         generate_config = visitor.last_generate_input.generate_config
         self.assertTrue(generate_config.in_think_mode)
         self.assertEqual(generate_config.max_thinking_tokens, 32000)
-
-    async def test_dash_generation_json_object_with_enable_thinking_keeps_both_constraints(
-        self,
-    ) -> None:
-        visitor = _FakeVisitor(_FakeAsyncStream([]))
-        tok = _dsv4_tokenizer()
-        env_cfg = _GenerateEnvCfg()
-        servicer = DashScInferenceServicer(
-            backend_visitor=visitor,
-            tokenizer=tok,
-            generate_env_config=env_cfg,
-            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-        )
-        req = self._valid_infer_request()
-        req.parameters["enable_thinking"].bool_param = True
-        req.parameters["response_format"].string_param = json.dumps(
-            {"type": "json_object"}
-        )
-
-        await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
-
-        self.assertEqual(visitor.enqueue_called, 1)
-        generate_config = visitor.last_generate_input.generate_config
-        self.assertTrue(generate_config.in_think_mode)
-        self.assertEqual(generate_config.end_think_token_ids, [128822, 271])
-        self.assertEqual(
-            json.loads(generate_config.response_format), {"type": "json_object"}
-        )
-
-    async def test_dash_generation_guided_json_with_enable_thinking_sets_response_format(
-        self,
-    ) -> None:
-        schema = {
-            "type": "object",
-            "properties": {"其他实体": {"type": "array", "items": {"type": "string"}}},
-            "required": ["其他实体"],
-        }
-        visitor = _FakeVisitor(_FakeAsyncStream([]))
-        tok = _dsv4_tokenizer()
-        env_cfg = _GenerateEnvCfg()
-        servicer = DashScInferenceServicer(
-            backend_visitor=visitor,
-            tokenizer=tok,
-            generate_env_config=env_cfg,
-            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-        )
-        req = self._valid_infer_request()
-        req.parameters["enable_thinking"].bool_param = True
-        req.parameters["guided_json"].string_param = json.dumps(
-            [schema], ensure_ascii=False
-        )
-
-        await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
-
-        self.assertEqual(visitor.enqueue_called, 1)
-        generate_config = visitor.last_generate_input.generate_config
-        self.assertTrue(generate_config.in_think_mode)
-        self.assertEqual(generate_config.end_think_token_ids, [128822, 271])
-        self.assertEqual(
-            json.loads(generate_config.response_format),
-            {"type": "json_schema", "json_schema": {"schema": schema}},
-        )
-        self.assertIsNone(generate_config.json_schema)
-
-    async def test_dash_generation_tool_call_structural_tag_reaches_generate_config(
-        self,
-    ) -> None:
-        tag = {
-            "format": {
-                "type": "triggered_tags",
-                "triggers": ["<｜DSML｜invoke"],
-                "tags": [
-                    {
-                        "type": "tag",
-                        "begin": '<｜DSML｜invoke name="get_weather">',
-                        "content": {
-                            "type": "json_schema",
-                            "json_schema": {"type": "object"},
-                        },
-                        "end": "</｜DSML｜invoke>",
-                    }
-                ],
-            }
-        }
-        visitor = _FakeVisitor(_FakeAsyncStream([]))
-        servicer = DashScInferenceServicer(backend_visitor=visitor)
-        req = self._valid_infer_request()
-        req.parameters["tool_call_structural_tag"].string_param = json.dumps(
-            tag, ensure_ascii=False
-        )
-
-        await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
-
-        self.assertEqual(visitor.enqueue_called, 1)
-        generate_config = visitor.last_generate_input.generate_config
-        self.assertEqual(json.loads(generate_config.structural_tag), tag)
-        self.assertIsNone(generate_config.response_format)
-        self.assertFalse(generate_config.json_format)
 
     async def test_dash_generation_budget_aliases_without_enable_thinking_keep_thinking(
         self,
@@ -2069,7 +896,7 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
                     backend_visitor=visitor,
                     tokenizer=tok,
                     generate_env_config=env_cfg,
-                    think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+                    think_runtime=build_think_runtime(tok, env_cfg),
                 )
                 req = self._valid_infer_request()
                 req.parameters[param_name].int64_param = 10
@@ -2080,32 +907,6 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
                 generate_config = visitor.last_generate_input.generate_config
                 self.assertTrue(generate_config.in_think_mode)
                 self.assertEqual(generate_config.max_thinking_tokens, 10)
-
-    async def test_max_completion_tokens_thinking_budget_keeps_backend_limit_repro(
-        self,
-    ) -> None:
-        visitor = _FakeVisitor(_FakeAsyncStream([]))
-        tok = _dsv4_tokenizer()
-        env_cfg = _GenerateEnvCfg()
-        servicer = DashScInferenceServicer(
-            backend_visitor=visitor,
-            tokenizer=tok,
-            generate_env_config=env_cfg,
-            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
-        )
-        req = self._valid_infer_request()
-        req.parameters["max_new_tokens"].int64_param = 200
-        req.parameters["max_completion_tokens"].int64_param = 100
-        req.parameters["enable_thinking"].bool_param = True
-        req.parameters["thinking_budget"].int64_param = 10
-
-        await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
-
-        self.assertEqual(visitor.enqueue_called, 1)
-        generate_config = visitor.last_generate_input.generate_config
-        self.assertEqual(generate_config.max_new_tokens, 100)
-        self.assertTrue(generate_config.in_think_mode)
-        self.assertEqual(generate_config.max_thinking_tokens, 10)
 
     async def test_real_mode_request_id_matches_generate_request_id(self) -> None:
         """Backend ``GenerateInput.request_id`` follows the same snowflake scheme as HTTP path."""

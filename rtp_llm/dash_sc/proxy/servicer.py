@@ -27,6 +27,14 @@ from rtp_llm.dash_sc.proto import predict_v2_pb2, predict_v2_pb2_grpc
 from rtp_llm.dash_sc.proxy.service_route import create_service_discovery_from_env
 from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
 
+# Static labels for the lightweight health/metadata RPCs. The proxy answers
+# these locally (no forward hop) so liveness probes don't depend on backend
+# discovery being warm.
+_SERVER_NAME = "dash_sc"
+_SERVER_VERSION = "1"
+_MODEL_VERSION = "1"
+_MODEL_PLATFORM = "rtp_llm"
+
 _FORWARD_CHANNEL_OPTS: list[tuple[str, int]] = [
     ("grpc.keepalive_time_ms", 30000),
     ("grpc.keepalive_timeout_ms", 10000),
@@ -208,6 +216,38 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                 server_id=self._server_id,
                 status=record.status,
             )
+
+    # ------------------------------------------------------------------
+    # Lightweight health + metadata RPCs answered locally by the proxy.
+    # Forwarding these to a discovered backend would mean a liveness
+    # probe fails as soon as discovery is empty / churning, which defeats
+    # the point of a liveness check. The proxy itself being able to serve
+    # an RPC is sufficient signal that the process is up.
+    # ------------------------------------------------------------------
+    async def ServerLive(self, request, context):
+        return predict_v2_pb2.ServerLiveResponse(live=True)
+
+    async def ServerReady(self, request, context):
+        return predict_v2_pb2.ServerReadyResponse(ready=True)
+
+    async def ModelReady(self, request, context):
+        return predict_v2_pb2.ModelReadyResponse(ready=True)
+
+    async def ServerMetadata(self, request, context):
+        return predict_v2_pb2.ServerMetadataResponse(
+            name=_SERVER_NAME,
+            version=_SERVER_VERSION,
+            extensions=[],
+        )
+
+    async def ModelMetadata(self, request, context):
+        return predict_v2_pb2.ModelMetadataResponse(
+            name=request.name or _SERVER_NAME,
+            versions=[_MODEL_VERSION],
+            platform=_MODEL_PLATFORM,
+            inputs=[],
+            outputs=[],
+        )
 
     async def _forward(
         self,

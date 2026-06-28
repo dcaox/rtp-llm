@@ -25,6 +25,9 @@ from rtp_llm.dash_sc.inference.servicer import (
     build_think_runtime,
 )
 from rtp_llm.dash_sc.proto import predict_v2_pb2
+from rtp_llm.dash_sc.test.support.dsv4 import _GenerateEnvCfg, _dsv4_tokenizer
+from rtp_llm.dash_sc.test.support.fakes import _FakeAsyncStream, _FakeVisitor
+from rtp_llm.dash_sc.test.support.proto import _unpack_int32_le
 from rtp_llm.utils.base_model_datatypes import AuxInfo, GenerateOutput, GenerateOutputs
 
 
@@ -43,70 +46,6 @@ _FIXTURE = (
 def _load_cases() -> list[dict]:
     with _FIXTURE.open() as f:
         return json.load(f)
-
-
-# ---------------------------------------------------------------------------
-# Fakes (kept tiny — same shape as servicer_test._FakeAsyncStream / _FakeVisitor)
-# ---------------------------------------------------------------------------
-
-
-class _FakeAsyncStream:
-    def __init__(self, chunks):
-        self._chunks = list(chunks)
-        self._emitted = 0
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if self._emitted >= len(self._chunks):
-            raise StopAsyncIteration
-        item = self._chunks[self._emitted]
-        self._emitted += 1
-        return item
-
-    async def aclose(self):
-        pass
-
-
-class _FakeVisitor:
-    def __init__(self, stream: _FakeAsyncStream):
-        self._stream = stream
-        self.enqueue_called = 0
-        self.last_generate_input = None
-        self.generate_inputs: list = []
-
-    async def enqueue(self, generate_input):
-        self.enqueue_called += 1
-        self.last_generate_input = generate_input
-        self.generate_inputs.append(generate_input)
-        return self._stream
-
-
-class _DSV4Tokenizer:
-    """Same dsv4-style mapping as servicer_test._dsv4_tokenizer."""
-
-    eos_token_id = 2
-    vocab_size = 200000
-
-    _MAPPING: dict[str, list[int]] = {
-        "<think>\n": [128821, 198],
-        "</think>\n\n": [128822, 271],
-        "<think>\n\n</think>\n\n": [128821, 271, 128822, 271],
-        "</think>": [128822],
-    }
-
-    def encode(self, text, add_special_tokens=True):
-        if text in self._MAPPING:
-            return list(self._MAPPING[text])
-        return [ord(c) % 65535 for c in text]
-
-
-class _GenerateEnvCfg:
-    think_mode = 1
-    think_end_token_id = -1
-    think_start_tag = "<think>\n"
-    think_end_tag = "</think>\n\n"
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +143,7 @@ def _build_servicer(case: dict, visitor: _FakeVisitor) -> DashScInferenceService
     tokenizer_kind = case.get("tokenizer")
     model_type = case.get("model_type")
     if tokenizer_kind == "dsv4" and model_type:
-        tok = _DSV4Tokenizer()
+        tok = _dsv4_tokenizer(fallback=True)
         env_cfg = _GenerateEnvCfg()
         return DashScInferenceServicer(
             backend_visitor=visitor,
@@ -226,12 +165,6 @@ def _outputs_by_name(infer):
         raw = infer.raw_output_contents[i] if i < len(infer.raw_output_contents) else b""
         by_name[out.name] = (out, raw)
     return by_name
-
-
-def _unpack_int32_le(raw: bytes) -> list[int]:
-    if not raw:
-        return []
-    return list(struct.unpack("<%di" % (len(raw) // 4), raw))
 
 
 def _decode_finish_reason(out, raw: bytes) -> int | None:

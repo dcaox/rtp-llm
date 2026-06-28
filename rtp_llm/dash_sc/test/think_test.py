@@ -49,8 +49,6 @@ def _cfg(mode: str = THINK_MODE_AUTO) -> DashScThinkConfig:
         end_think_token_ids=_END,
         eos_tokens=_EOS,
         empty_tokens=_EMPTY,
-        is_deepseek_v4=True,
-        dsv4_abort_token_id=1,
     )
 
 

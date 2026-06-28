@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import struct
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -26,34 +25,9 @@ from rtp_llm.dash_sc.proxy.service_route_config import (
     parse_service_route_config,
 )
 from rtp_llm.dash_sc.proxy.servicer import DashScProxyServicer
+from rtp_llm.dash_sc.test.support.fakes import _drain
+from rtp_llm.dash_sc.test.support.proto import _make_request, _make_response
 from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
-
-
-def _make_request(
-    model_name: str = "test_model", id: str = "test_id"
-) -> predict_v2_pb2.ModelInferRequest:
-    """Create a minimal ModelInferRequest for testing."""
-    req = predict_v2_pb2.ModelInferRequest()
-    req.model_name = model_name
-    req.id = id
-    inp = req.inputs.add()
-    inp.name = "input_ids"
-    inp.datatype = "INT32"
-    inp.shape.append(2)
-    req.raw_input_contents.append(struct.pack("<2i", 1, 2))
-    return req
-
-
-def _make_response() -> predict_v2_pb2.ModelStreamInferResponse:
-    """Create a minimal ModelStreamInferResponse for testing."""
-    resp = predict_v2_pb2.ModelStreamInferResponse()
-    infer = resp.infer_response
-    out = infer.outputs.add()
-    out.name = "output"
-    out.datatype = "INT32"
-    out.shape.append(1)
-    infer.raw_output_contents.append(struct.pack("<i", 42))
-    return resp
 
 
 def _make_finished_response() -> predict_v2_pb2.ModelStreamInferResponse:
@@ -95,10 +69,6 @@ class _FakeChannel:
 
     async def close(self):
         self.closed = True
-
-
-async def _drain(aiter):
-    return [x async for x in aiter]
 
 
 async def _request_gen(*reqs):

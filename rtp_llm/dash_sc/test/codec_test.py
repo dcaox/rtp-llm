@@ -24,11 +24,8 @@ from rtp_llm.dash_sc.codec import (
 )
 from rtp_llm.dash_sc.inference.servicer import stream_log_tag
 from rtp_llm.dash_sc.proto import predict_v2_pb2
+from rtp_llm.dash_sc.test.support.proto import _add_tensor, _unpack_int32_le
 from rtp_llm.utils.base_model_datatypes import AuxInfo, GenerateOutput, GenerateOutputs
-
-
-def _unpack_int32_le(raw: bytes) -> list[int]:
-    return list(struct.unpack("<%di" % (len(raw) // 4), raw))
 
 
 def _unpack_int64_le(raw: bytes) -> list[int]:
@@ -95,20 +92,6 @@ def _dashscope_sequence_as_tag_structural_tag() -> dict:
             "end": end["value"],
         }
     }
-
-
-def _add_tensor(
-    req: predict_v2_pb2.ModelInferRequest,
-    name: str,
-    datatype: str,
-    shape: list[int],
-    raw: bytes,
-) -> None:
-    inp = req.inputs.add()
-    inp.name = name
-    inp.datatype = datatype
-    inp.shape[:] = shape
-    req.raw_input_contents.append(raw)
 
 
 class DashScGrpcRequestTest(TestCase):
@@ -273,10 +256,12 @@ class DashScGrpcRequestTest(TestCase):
             {"type": "json_schema", "json_schema": {"schema": schema}},
         )
 
-    def test_parse_sampling_guided_json_list_sets_response_format_json_schema(
+    def test_parse_sampling_guided_json_sources_set_response_format_json_schema(
         self,
     ) -> None:
-        schema = {
+        """Every supported ``guided_json`` shape lands as ``json_schema`` on both
+        ``SamplingParams`` and ``GenerateConfig``; ``json_schema`` is never set."""
+        unicode_schema = {
             "type": "object",
             "properties": {
                 "人物": {"type": "array", "items": {"type": "string"}},
@@ -288,66 +273,74 @@ class DashScGrpcRequestTest(TestCase):
             },
             "required": ["人物", "其他实体"],
         }
-        req = predict_v2_pb2.ModelInferRequest()
-        req.parameters["guided_json"].string_param = json.dumps(
-            [schema], ensure_ascii=False
+        cases = [
+            (
+                "list_of_schema",
+                unicode_schema,
+                {"guided_json": json.dumps([unicode_schema], ensure_ascii=False)},
+            ),
+            (
+                "list_of_json_string",
+                {
+                    "type": "object",
+                    "properties": {
+                        "地点": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["地点"],
+                },
+                None,  # filled below
+            ),
+            (
+                "overrides_response_format",
+                {"type": "array", "items": {"type": "string"}},
+                None,
+            ),
+            (
+                "nested_dash_parameters",
+                {"type": "object", "properties": {"name": {"type": "string"}}},
+                None,
+            ),
+        ]
+        # Fill request-builder closures for the dynamic cases.
+        cases[1] = (
+            cases[1][0],
+            cases[1][1],
+            {
+                "guided_json": json.dumps(
+                    [json.dumps(cases[1][1], ensure_ascii=False)], ensure_ascii=False
+                )
+            },
+        )
+        cases[2] = (
+            cases[2][0],
+            cases[2][1],
+            {
+                "response_format": json.dumps({"type": "json_object"}),
+                "guided_json": json.dumps([cases[2][1]]),
+            },
+        )
+        cases[3] = (
+            cases[3][0],
+            cases[3][1],
+            {
+                "ds_header_attributes": json.dumps(
+                    {"parameters": {"guided_json": [cases[3][1]]}}
+                ),
+            },
         )
 
-        sp = parse_sampling_params(req)
-        config = sp.to_generate_config()
+        for label, schema, params in cases:
+            with self.subTest(case=label):
+                req = predict_v2_pb2.ModelInferRequest()
+                for name, value in params.items():
+                    req.parameters[name].string_param = value
 
-        self._assert_guided_json_response_format(sp.response_format, schema)
-        self._assert_guided_json_response_format(config.response_format, schema)
-        self.assertIsNone(config.json_schema)
+                sp = parse_sampling_params(req)
+                config = sp.to_generate_config()
 
-    def test_parse_sampling_guided_json_list_string_sets_response_format_json_schema(
-        self,
-    ) -> None:
-        schema = {
-            "type": "object",
-            "properties": {"地点": {"type": "array", "items": {"type": "string"}}},
-            "required": ["地点"],
-        }
-        req = predict_v2_pb2.ModelInferRequest()
-        req.parameters["guided_json"].string_param = json.dumps(
-            [json.dumps(schema, ensure_ascii=False)], ensure_ascii=False
-        )
-
-        sp = parse_sampling_params(req)
-        config = sp.to_generate_config()
-
-        self._assert_guided_json_response_format(sp.response_format, schema)
-        self._assert_guided_json_response_format(config.response_format, schema)
-        self.assertIsNone(config.json_schema)
-
-    def test_parse_sampling_guided_json_overrides_response_format(self) -> None:
-        schema = {"type": "array", "items": {"type": "string"}}
-        req = predict_v2_pb2.ModelInferRequest()
-        req.parameters["response_format"].string_param = json.dumps(
-            {"type": "json_object"}
-        )
-        req.parameters["guided_json"].string_param = json.dumps([schema])
-
-        sp = parse_sampling_params(req)
-        config = sp.to_generate_config()
-
-        self._assert_guided_json_response_format(sp.response_format, schema)
-        self._assert_guided_json_response_format(config.response_format, schema)
-        self.assertIsNone(config.json_schema)
-
-    def test_parse_sampling_guided_json_from_nested_dash_parameters(self) -> None:
-        schema = {"type": "object", "properties": {"name": {"type": "string"}}}
-        req = predict_v2_pb2.ModelInferRequest()
-        req.parameters["ds_header_attributes"].string_param = json.dumps(
-            {"parameters": {"guided_json": [schema]}}
-        )
-
-        sp = parse_sampling_params(req)
-        config = sp.to_generate_config()
-
-        self._assert_guided_json_response_format(sp.response_format, schema)
-        self._assert_guided_json_response_format(config.response_format, schema)
-        self.assertIsNone(config.json_schema)
+                self._assert_guided_json_response_format(sp.response_format, schema)
+                self._assert_guided_json_response_format(config.response_format, schema)
+                self.assertIsNone(config.json_schema)
 
     def test_parse_sampling_response_format_from_nested_dash_parameters(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
@@ -585,10 +578,8 @@ class DashScGrpcRequestTest(TestCase):
     def test_parse_sampling_max_new_tokens_negative_keeps_signal_repro_p3(
         self,
     ) -> None:
-        """P3 repro: a negative ``max_new_tokens`` is silently clamped to 0,
-        which the backend later rejects with ``FtRuntimeException`` (HTTP 500).
-        Expected: codec preserves the signed value so the caller can decide
-        between rejecting up-front or substituting a server default."""
+        """repro_p3: codec preserves negative ``max_new_tokens`` so the caller
+        can reject up-front instead of trusting backend clamp-to-zero."""
         req = predict_v2_pb2.ModelInferRequest()
         _add_tensor(req, "max_new_tokens", "INT32", [1], struct.pack("<i", -1))
         sp = parse_sampling_params(req)
@@ -691,16 +682,14 @@ class DashScGrpcRequestTest(TestCase):
         _add_tensor(req, "max_new_think_tokens", "INT32", [1], struct.pack("<i", 0))
         sp = parse_sampling_params(req)
         self.assertEqual(sp.max_new_think_tokens, 0)
-        # The servicer later turns zero budget into no-thinking while retaining
-        # think boundary ids for C++ static masking.
         self.assertEqual(sp.to_generate_config().max_thinking_tokens, 0)
 
     def test_parse_sampling_max_think_length_priority_and_negative(self) -> None:
+        # max_think_length wins over max_new_think_tokens; negative → INT32_MAX.
         req = predict_v2_pb2.ModelInferRequest()
         _add_tensor(req, "max_new_think_tokens", "INT32", [1], struct.pack("<i", 0))
         _add_tensor(req, "max_think_length", "INT32", [1], struct.pack("<i", -1))
         sp = parse_sampling_params(req)
-        # raw value stored; to_generate_config maps negative → INT32_MAX
         self.assertEqual(sp.max_new_think_tokens, -1)
         self.assertEqual(sp.to_generate_config().max_thinking_tokens, 2_147_483_647)
 
@@ -747,17 +736,16 @@ class DashScGrpcRequestTest(TestCase):
         op = parse_other_params(req)
         self.assertEqual(op, OtherParams(return_input_ids=False))
 
-    def test_parse_other_params_bool(self) -> None:
-        req = predict_v2_pb2.ModelInferRequest()
-        _add_tensor(req, "return_input_ids", "BOOL", [1], b"\x01")
-        op = parse_other_params(req)
-        self.assertTrue(op.return_input_ids)
-
-    def test_parse_other_params_int32(self) -> None:
-        req = predict_v2_pb2.ModelInferRequest()
-        _add_tensor(req, "return_input_ids", "INT32", [1], struct.pack("<i", 0))
-        op = parse_other_params(req)
-        self.assertFalse(op.return_input_ids)
+    def test_parse_other_params_return_input_ids_types(self) -> None:
+        cases = [
+            ("BOOL", b"\x01", True),
+            ("INT32", struct.pack("<i", 0), False),
+        ]
+        for datatype, raw, expected in cases:
+            with self.subTest(datatype=datatype):
+                req = predict_v2_pb2.ModelInferRequest()
+                _add_tensor(req, "return_input_ids", datatype, [1], raw)
+                self.assertEqual(parse_other_params(req).return_input_ids, expected)
 
     def test_parse_other_params_thinking_controls(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
@@ -781,26 +769,37 @@ class DashScGrpcRequestTest(TestCase):
             op.request_headers, {"user_id": "u1", "x-dashscope-apikeyid": "ak1"}
         )
 
-    def test_parse_other_params_reasoning_effort_max_alias(self) -> None:
-        req = predict_v2_pb2.ModelInferRequest()
-        req.parameters["reasoning_effort"].string_param = "max"
-        op = parse_other_params(req)
-        self.assertEqual(op.reasoning_effort, "xhigh")
-
-    def test_parse_other_params_reasoning_effort_from_dashscope_attrs(self) -> None:
-        req = predict_v2_pb2.ModelInferRequest()
-        req.parameters["ds_header_attributes"].string_param = json.dumps(
-            {"parameters": {"reasoning_effort": {"effort": "max"}}}
-        )
-        op = parse_other_params(req)
-        self.assertEqual(op.reasoning_effort, "xhigh")
-
-        req = predict_v2_pb2.ModelInferRequest()
-        req.parameters["ds_header_attributes"].string_param = json.dumps(
-            {"body": {"reasoning_effort": "max"}}
-        )
-        op = parse_other_params(req)
-        self.assertEqual(op.reasoning_effort, "xhigh")
+    def test_parse_other_params_reasoning_effort_sources(self) -> None:
+        """``"max"`` from any of the supported sources normalizes to ``"xhigh"``."""
+        cases = [
+            ("direct", {"reasoning_effort": ("string", "max")}),
+            (
+                "ds_attrs_parameters",
+                {
+                    "ds_header_attributes": (
+                        "string",
+                        json.dumps(
+                            {"parameters": {"reasoning_effort": {"effort": "max"}}}
+                        ),
+                    )
+                },
+            ),
+            (
+                "ds_attrs_body",
+                {
+                    "ds_header_attributes": (
+                        "string",
+                        json.dumps({"body": {"reasoning_effort": "max"}}),
+                    )
+                },
+            ),
+        ]
+        for label, params in cases:
+            with self.subTest(source=label):
+                req = predict_v2_pb2.ModelInferRequest()
+                for name, (_kind, value) in params.items():
+                    req.parameters[name].string_param = value
+                self.assertEqual(parse_other_params(req).reasoning_effort, "xhigh")
 
     def test_parse_other_params_dashscope_body_thinking_aliases(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
@@ -926,8 +925,7 @@ class BuildStreamResponseFromGenerateOutputsTest(TestCase):
         }
         generated = next(out for out in infer.outputs if out.name == "generated_ids")
         self.assertEqual(list(generated.shape), [1, 0])
-        # Empty INT32 tensors carry one filler element to keep raw_output_contents
-        # aligned; consumers must trust the declared shape.
+        # Empty INT32 tensors carry one filler element — consumers trust shape.
         self.assertEqual(_unpack_int32_le(by_name["generated_ids"]), [0])
         self.assertEqual(
             _unpack_int64_le(by_name["finish_reason"]),
@@ -935,15 +933,8 @@ class BuildStreamResponseFromGenerateOutputsTest(TestCase):
         )
 
     def test_finish_reason_length_override_repro_p1(self) -> None:
-        """P1 repro: when generation finishes because ``max_new_tokens`` was
-        reached, the wire protocol currently has no way to signal 'length' —
-        ``finished=True`` always maps to 0 (stop), so dashscope-serving
-        collapses every cutoff into ``finish_reason='stop'``.
-
-        Expected fix: codec exposes ``FINISH_REASON_LENGTH = 1`` and
-        ``build_stream_response_from_generate_outputs`` takes a
-        ``finish_reason_override`` argument the caller can set when the
-        cumulative output reaches the per-request budget."""
+        """repro_p1: ``finish_reason_override=FINISH_REASON_LENGTH`` lets the
+        caller distinguish budget cutoff from natural stop on the wire."""
         from rtp_llm.dash_sc.codec import FINISH_REASON_LENGTH
 
         out = GenerateOutput(

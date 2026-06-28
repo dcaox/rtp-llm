@@ -502,19 +502,10 @@ class DashScApp:
                     self.py_env_configs.repetition_detection_config,
                     base_tok,
                 )
-                # ``think_terminate_token_id`` <= 0 means the operator turned off
-                # the in-stream "stop thinking" branch via env/args; carry that
-                # through as ``None`` so the servicer skips the path entirely.
-                env_terminate_id = (
-                    self.py_env_configs.generate_env_config.think_terminate_token_id
-                )
                 think_runtime = build_think_runtime(
                     base_tok,
                     self.py_env_configs.generate_env_config,
                     model_config.model_type,
-                    terminate_token_id=(
-                        env_terminate_id if env_terminate_id > 0 else None
-                    ),
                 )
                 servicer = DashScInferenceServicer(
                     backend_visitor=backend_visitor,

@@ -48,8 +48,6 @@ class DashScThinkConfig:
     end_think_token_ids: tuple[int, ...] = ()
     eos_tokens: tuple[int, ...] = ()
     empty_tokens: tuple[int, ...] = ()
-    is_deepseek_v4: bool = False
-    dsv4_abort_token_id: int = 1
 
     @staticmethod
     def disabled() -> "DashScThinkConfig":

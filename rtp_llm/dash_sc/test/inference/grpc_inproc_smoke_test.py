@@ -20,7 +20,6 @@ import grpc
 from rtp_llm.dash_sc.proto import predict_v2_pb2_grpc
 from rtp_llm.dash_sc.server import DashScGrpcServer
 from rtp_llm.dash_sc.test.inference.request_smoke_test import (
-    _FakeVisitor,
     _assert_generate_config,
     _assert_response,
     _build_fake_stream,
@@ -28,6 +27,7 @@ from rtp_llm.dash_sc.test.inference.request_smoke_test import (
     _build_servicer,
     _load_cases,
 )
+from rtp_llm.dash_sc.test.support.fakes import _FakeVisitor
 
 
 def _free_port() -> int:

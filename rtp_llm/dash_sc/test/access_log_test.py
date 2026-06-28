@@ -1,17 +1,8 @@
 """Unit tests for the dash_sc gRPC access-log data + leaf functions.
 
-The shared access-log interceptor is gone — each servicer owns its
-``ModelStreamInfer`` lifecycle inline (see ``inference/servicer.py`` /
-``proxy/servicer.py`` and their tests). What's left to cover here is the
-transport-agnostic machinery those servicers compose:
-
-- status classification (:func:`rtp_llm.dash_sc.status.classify_rpc_exception` /
-  :func:`~rtp_llm.dash_sc.status.classify_error_message` /
-  :meth:`GrpcAccessRecord.resolve_status`);
-- upstream correlation capture (:meth:`GrpcAccessRecord.create`);
-- response-frame accounting + flat schema (:meth:`GrpcAccessRecord.build_record`);
-- log emission (:func:`emit_query_log` / :func:`emit_access_log`);
-- kmonitor fan-out (:mod:`rtp_llm.dash_sc.grpc_metrics`).
+Covers status classification, correlation capture, frame accounting, log
+emission, and kmonitor fan-out for the transport-agnostic machinery the
+servicers compose.
 """
 
 from __future__ import annotations
@@ -40,6 +31,7 @@ from rtp_llm.dash_sc.access_record import GrpcAccessRecord
 from rtp_llm.dash_sc.proto import predict_v2_pb2
 from rtp_llm.dash_sc.repetition_monitor import ToolCallLoopResult
 from rtp_llm.dash_sc.status import classify_error_message, classify_rpc_exception
+from rtp_llm.dash_sc.test.support.asserts import replay_responses
 from rtp_llm.metrics import AccMetrics, GaugeMetrics
 from rtp_llm.ops import RoleType
 
@@ -206,7 +198,6 @@ class InitLoggerTest(TestCase):
 
 class ClassifyErrorMessageTest(TestCase):
     def test_typed_class_prefix(self) -> None:
-        # service.py formats backend exceptions as ``f"{type(e).__name__}: {e}"``.
         self.assertEqual(
             classify_error_message("RuntimeError: kv cache oom"),
             "BACKEND_RuntimeError",
@@ -289,7 +280,6 @@ class ResolveStatusTest(TestCase):
         self.assertEqual(rec.status, "8400_MASTER_NO_AVAILABLE_WORKER")
 
     def test_completed_then_teardown_exception_stays_ok(self) -> None:
-        # Inference delivered (terminal_seen) then a late RpcError at close.
         rec = _make_record(terminal_seen=True)
         rec.resolve_status(_FakeContext(code=grpc.StatusCode.OK), grpc.RpcError())
         self.assertEqual(rec.status, "OK")
@@ -380,30 +370,18 @@ class BuildRecordTest(TestCase):
         rec.capture_structured_request(
             _make_infer_request(input_ids=[10, 20, 30], sampling={"max_new_tokens": 32})
         )
-        for resp, ids, finished, finish_reason, cached in (
-            (_make_stream_response(generated_ids=[10]), [10], False, 2, 8),
-            (_make_stream_response(generated_ids=[20, 30]), [20, 30], False, 2, None),
-            (_make_stream_response(generated_ids=[40]), [40], True, 0, None),
-        ):
-            rec.record_generated_ids(ids)
-            _, now = rec.record_response_chunk(resp)
-            if rec.prompt_cached_token_num is None and cached is not None:
-                rec.prompt_cached_token_num = cached
-            rec.finish_reason = finish_reason
-            rec.finished = finished
-            delta_len = len(ids)
-            rec.output_len += delta_len
-            rec.token_frame_count += 1
-            rec.max_tokens_per_frame = max(rec.max_tokens_per_frame, delta_len)
-            if delta_len > 1:
-                rec.multi_token_frame_count += 1
-            if rec.first_token_ts is None:
-                rec.first_token_ts = now
-                rec.first_token_frame_len = delta_len
-            rec.last_token_ts = now
-            if finished and not rec.terminal_seen:
-                rec.terminal_seen = True
-                rec.terminal_ts = now
+        replay_responses(
+            rec,
+            responses=[
+                _make_stream_response(generated_ids=[10]),
+                _make_stream_response(generated_ids=[20, 30]),
+                _make_stream_response(generated_ids=[40]),
+            ],
+            generated_ids=[[10], [20, 30], [40]],
+            finish_reasons=[2, 2, 0],
+            finished_flags=[False, False, True],
+            cached_overrides=[8, None, None],
+        )
         payload = rec.build_record(server_id=1, rank_id=0)
 
         self.assertEqual(payload["capture_mode"], "struct")
@@ -588,8 +566,7 @@ class BuildRecordTest(TestCase):
         self.assertEqual(payload["buffered_stage"], "flushed_both")
         self.assertIsNotNone(payload["request_controls"])
         self.assertNotIn("raw_responses", payload)
-        # Forwarder keeps its no-structured-payload contract: token ids and
-        # frontend-only statistics are not observed, so they are not logged.
+        # Forwarder no-structured-payload contract: token ids + frontend-only stats absent.
         for field in (
             "latency_ttft_ms",
             "latency_tpot_ms",
@@ -701,9 +678,7 @@ class GrpcMetricsTest(TestCase):
         self.mock_kmon.report.side_effect = lambda m, v=1, tags=None: self.calls.append(
             (m, v, dict(tags or {}))
         )
-        # The per-process rank/server ids the servicers hold once on construction
-        # and pass to every report call; ``grpc_metrics`` derives the memoized tag
-        # dict from them.
+        # Per-process rank/server ids → memoized tag dict.
         self.rank_id = 0
         self.server_id = 1
         self.tags = grpc_metrics._metric_tags(self.rank_id, self.server_id)
@@ -810,8 +785,7 @@ class GrpcMetricsTest(TestCase):
 
     def test_done_tool_call_loop_family(self) -> None:
         rec = _make_record()
-        # Monitor verdict is computed before report_frontend_rpc_done; here we stub it to
-        # the "loop hit" shape and assert the metric projection.
+        # Stub monitor verdict to "loop hit" → assert metric projection.
         rec._repetition_monitor = SimpleNamespace(
             tool_call_loop_check_ms=1.5,
             tool_call_loop_result=ToolCallLoopResult(
