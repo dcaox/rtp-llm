@@ -64,7 +64,7 @@ from rtp_llm.server.request_headers import (
     extract_request_headers,
     extract_trace_id,
 )
-from rtp_llm.utils.base_model_datatypes import GenerateInput, RequestInfo
+from rtp_llm.utils.base_model_datatypes import AuxInfo, GenerateInput, RequestInfo
 from rtp_llm.utils.util import AtomicCounter
 
 # Phase-2 dash_sc_request_id (response infer.id) suffix; keeps client able to tell
@@ -82,7 +82,7 @@ _INT32_MAX = 2_147_483_647
 _PARTIAL_RESPONSE_METADATA = (("x-dashscope-partialresponse", "true"),)
 
 
-def _exception_metric_code(error_code: Any) -> str:
+def _exception_metric_code(error_code: int) -> str:
     code = int(error_code)
     try:
         return f"{code}_{ExceptionType.from_value(code)}"
@@ -90,7 +90,9 @@ def _exception_metric_code(error_code: Any) -> str:
         return str(code)
 
 
-def _set_access_backend_error_code(access_agg: Any, e: BaseException) -> None:
+def _set_access_backend_error_code(
+    access_agg: GrpcAccessRecord | None, e: BaseException
+) -> None:
     if access_agg is None:
         return
     if not isinstance(e, FtRuntimeException):
@@ -325,15 +327,13 @@ def _make_generate_input(
     *,
     request_id: int,
     input_ids_list: list[int],
-    generate_config: Any,
+    generate_config: GenerateConfig,
     invocation_metadata: Optional[Any],
     request_headers: Optional[dict[str, str]] = None,
 ) -> GenerateInput:
     headers = dict(request_headers or {})
     headers.update(_headers_from_invocation_metadata(invocation_metadata))
-    trace_id = str(
-        getattr(generate_config, "trace_id", "") or extract_trace_id(headers) or ""
-    )
+    trace_id = str(generate_config.trace_id or extract_trace_id(headers) or "")
     return GenerateInput(
         request_id=request_id,
         token_ids=torch.tensor(input_ids_list, dtype=torch.int),
@@ -385,7 +385,7 @@ def _clone_generate_config(generate_config: GenerateConfig) -> GenerateConfig:
 
 
 def _apply_request_overrides(
-    generate_config: Any,
+    generate_config: GenerateConfig,
     sampling: SamplingParams,
     other: OtherParams,
     runtime: _ThinkRuntime,
@@ -414,10 +414,10 @@ def _apply_request_overrides(
         if hasattr(generate_config, "thinking"):
             generate_config.thinking = False
     elif (other.enable_thinking is True or request_max_think is not None) and (
-        getattr(generate_config, "end_think_token_ids", None) or runtime.eos_tokens
+        generate_config.end_think_token_ids or runtime.eos_tokens
     ):
         generate_config.in_think_mode = True
-        if not getattr(generate_config, "end_think_token_ids", None):
+        if not generate_config.end_think_token_ids:
             generate_config.end_think_token_ids = list(runtime.eos_tokens)
         if hasattr(generate_config, "thinking"):
             generate_config.thinking = True
@@ -432,7 +432,7 @@ def _apply_request_overrides(
     if other.traffic_reject_priority is not None:
         generate_config.traffic_reject_priority = int(other.traffic_reject_priority)
     if other.reasoning_effort is not None:
-        kwargs = dict(getattr(generate_config, "chat_template_kwargs", None) or {})
+        kwargs = dict(generate_config.chat_template_kwargs or {})
         kwargs["reasoning_effort"] = other.reasoning_effort
         generate_config.chat_template_kwargs = kwargs
 
@@ -457,7 +457,7 @@ async def iter_real_model_stream_infer(
     generate_env_config: Any = None,
     think_runtime: Optional[_ThinkRuntime] = None,
     phase2_request_id_factory: Optional[Callable[[], int]] = None,
-    access_agg: Any = None,
+    access_agg: GrpcAccessRecord | None = None,
     yield_access_stats: bool = False,
 ) -> AsyncIterator[predict_v2_pb2.ModelStreamInferResponse]:
     """Run enqueue on ``backend_visitor`` and yield one proto per chunk as the backend streams.
@@ -507,10 +507,7 @@ async def iter_real_model_stream_infer(
         if generate_env_config is not None:
             try:
                 hf_tok = _hf_tokenizer(tokenizer)
-                if (
-                    hf_tok is None
-                    and getattr(generate_env_config, "think_end_token_id", -1) == -1
-                ):
+                if hf_tok is None and generate_env_config.think_end_token_id == -1:
                     logging.warning(
                         "[DashScGrpc] [%s] skip add_thinking_params: tokenizer missing",
                         tag,
@@ -522,11 +519,9 @@ async def iter_real_model_stream_infer(
                     "[DashScGrpc] [%s] add_thinking_params failed: %s", tag, e
                 )
         begin_think_tokens = list(runtime.bos_tokens or tuple(echo_prefix_ids or ()))
-        if begin_think_tokens and hasattr(generate_config, "begin_think_token_ids"):
+        if begin_think_tokens:
             generate_config.begin_think_token_ids = begin_think_tokens
-        if runtime.eos_tokens and not getattr(
-            generate_config, "end_think_token_ids", None
-        ):
+        if runtime.eos_tokens and not generate_config.end_think_token_ids:
             generate_config.end_think_token_ids = list(runtime.eos_tokens)
         _apply_request_overrides(generate_config, sampling, other, runtime)
         if extra_stop_word_ids:
@@ -550,16 +545,14 @@ async def iter_real_model_stream_infer(
         max_id = runtime.max_token_id
         term_id = runtime.terminate_token_id
         think_close_token_id = runtime.close_token_id
-        max_new_tokens = int(getattr(generate_config, "max_new_tokens", 0) or 0)
+        max_new_tokens = int(generate_config.max_new_tokens or 0)
         matched_think_bos_ids = matched_echo_ids or _matched_echo_prefix_ids(
             input_ids_list, list(runtime.bos_tokens)
         )
         # ``runtime.phase2_enabled`` is the init-time gate (model_type + empty_tokens
         # availability). ``in_think_mode`` is per-request — ``add_thinking_params``
         # sets it from generate_config and a request can override it.
-        phase2_enabled = runtime.phase2_enabled and bool(
-            getattr(generate_config, "in_think_mode", False)
-        )
+        phase2_enabled = runtime.phase2_enabled and bool(generate_config.in_think_mode)
         cumulative_sent_ids: list[int] = []
         generate_think_token_num: Optional[int] = None
         generate_input = _make_generate_input(
@@ -569,7 +562,7 @@ async def iter_real_model_stream_infer(
             invocation_metadata=invocation_metadata,
             request_headers=other.request_headers,
         )
-        is_streaming = bool(getattr(generate_config, "is_streaming", True))
+        is_streaming = bool(generate_config.is_streaming)
         logging.debug("[DashScGrpc] [%s] generate_input: %s", tag, generate_input)
         request_shape = list(request.inputs[0].shape) if request.inputs else None
         chunk_idx = 0
@@ -590,7 +583,7 @@ async def iter_real_model_stream_infer(
                 raise ValueError("empty generate_outputs in backend chunk")
             out_py = go.generate_outputs[0]
             generated_ids = _token_ids_list_from_generate_output(out_py)
-            aux_info = getattr(out_py, "aux_info", None)
+            aux_info = out_py.aux_info
             prompt_token_num = (
                 int(aux_info.input_len) if aux_info is not None else len(input_ids_list)
             )
@@ -917,20 +910,23 @@ async def iter_real_model_stream_infer(
                         else LLMFinishReason.STREAMING
                     )
                 )
-                aux_info = getattr(out_py, "aux_info", None)
-                prompt_token_num = (
-                    int(aux_info.input_len)
-                    if aux_info is not None
-                    else len(phase2_input_ids)
-                )
-                prompt_cached_token_num = (
-                    int(aux_info.reuse_len) if aux_info is not None else 0
-                )
-                if (
-                    access_agg is not None
-                    and aux_info is not None
-                    and aux_info.role_addrs
-                ):
+                aux_info = out_py.aux_info
+                phase2_prompt_token_num = len(input_ids_list)
+                if aux_info is None:
+                    out_py.aux_info = AuxInfo(
+                        input_len=phase2_prompt_token_num,
+                        reuse_len=0,
+                    )
+                    aux_info = out_py.aux_info
+                else:
+                    aux_info.input_len = phase2_prompt_token_num
+                    aux_info.reuse_len = min(
+                        aux_info.reuse_len, phase2_prompt_token_num
+                    )
+
+                prompt_token_num = phase2_prompt_token_num
+                prompt_cached_token_num = int(aux_info.reuse_len)
+                if access_agg is not None and aux_info.role_addrs:
                     # model_rpc_client copies the final submitted role_addrs here.
                     access_agg.record_role_addrs(aux_info.role_addrs, phase="phase2")
                 response = build_stream_response_from_generate_outputs(
@@ -1214,9 +1210,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                 if sampling is not None and sampling.max_new_tokens <= 0:
                     param_name = (
                         "max_completion_tokens"
-                        if getattr(
-                            sampling, "max_new_tokens_from_completion_alias", False
-                        )
+                        if sampling.max_new_tokens_from_completion_alias
                         else "max_new_tokens"
                     )
                     error_spec = DASH_ERROR_BAD_REQUEST

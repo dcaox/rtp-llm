@@ -422,9 +422,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["status_code"], 503)
         self.assertIn("route failed", payload["status_message"])
         self.assertEqual(_finish_reason(chunks[0]), LLMFinishReason.TASK_LIST_FULL)
-        self.assertEqual(
-            access_agg.backend_error_code, "8500_ROUTE_ERROR"
-        )
+        self.assertEqual(access_agg.backend_error_code, "8500_ROUTE_ERROR")
 
     async def test_stream_exception_yields_error_message(self) -> None:
         req = self._minimal_request()
@@ -629,7 +627,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                 GenerateOutput(
                     output_ids=torch.tensor([20, 21, 22], dtype=torch.int32),
                     finished=True,
-                    aux_info=AuxInfo(input_len=4, reuse_len=0),
+                    aux_info=AuxInfo(input_len=6, reuse_len=6),
                 )
             ]
         )
@@ -701,6 +699,14 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         )
         phase2_input_ids = visitor.generate_inputs[1].token_ids.cpu().int().tolist()
         self.assertEqual(phase2_input_ids, [7, 8, 128821, 271, 128822, 271])
+        self.assertEqual(
+            chunks[2].infer_response.parameters["prompt_token_num"].int64_param,
+            3,
+        )
+        self.assertEqual(
+            chunks[2].infer_response.parameters["prompt_cached_token_num"].int64_param,
+            3,
+        )
         self.assertEqual(
             json.loads(visitor.generate_inputs[0].generate_config.response_format),
             {"type": "json_object"},
@@ -1487,9 +1493,9 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(phase2_chunks), 1)
         self.assertEqual(_gen_ids(phase2_chunks[0]), [20])
         self.assertEqual(
-            phase2_chunks[0].infer_response.parameters[
-                "incremental_output"
-            ].int64_param,
+            phase2_chunks[0]
+            .infer_response.parameters["incremental_output"]
+            .int64_param,
             1,
         )
         self.assertEqual(_finish_reason(phase2_chunks[0]), LLMFinishReason.STREAMING)
