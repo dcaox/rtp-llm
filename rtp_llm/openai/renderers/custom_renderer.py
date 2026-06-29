@@ -347,11 +347,7 @@ class CustomChatRenderer:
         self.extra_stop_word_ids_list: List[List[int]] = []
 
     def prompt_preopens_think(self, request: ChatCompletionRequest) -> bool:
-        """Return True if the rendered prompt leaves the assistant turn inside
-        an open `<think>` block (Qwen3.5 with enable_thinking=true), so the
-        model's first emitted text belongs to reasoning. Whitespace-tolerant
-        suffix match: chat templates may end the assistant prefix with
-        `<think>`, `<think>\\n`, or `<think>\\n\\n` depending on version."""
+        """True if the rendered prompt ends inside an open `<think>` block (whitespace-tolerant)."""
         if not self.think_mode or not self.think_start_tag:
             return False
         try:

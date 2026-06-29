@@ -1,5 +1,15 @@
 #pragma once
 
+// GPU-only header. CPU/ARM builds compile cuda_graph code out via BUILD selects;
+// any direct or transitive include from a non-GPU translation unit is a bug.
+// Two checks: USING_CUDA / USING_ROCM may be undefined (GPU configs) or defined as 0 (cpu/arm bazelrc).
+#if !defined(USING_CUDA) && !defined(USING_ROCM)
+#error "cuda_graph_device_shims.h is GPU-only; do not include it from CPU/ARM build paths."
+#endif
+#if !USING_CUDA && !USING_ROCM
+#error "cuda_graph_device_shims.h is GPU-only; do not include it from CPU/ARM build paths."
+#endif
+
 #include <cstdint>
 #include <pybind11/pybind11.h>
 #include <torch/torch.h>

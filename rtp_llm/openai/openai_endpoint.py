@@ -167,14 +167,7 @@ class OpenaiEndpoint(object):
 
     @staticmethod
     def _apply_response_format(rf: "ResponseFormat", config: GenerateConfig) -> None:
-        """Stage rf onto config and let GenerateConfig's projection do the work.
-
-        Shape/required-payload validation lives in ResponseFormat._check_payload
-        (pydantic). Projection to typed grammar fields + clearing of stale
-        extra_configs constraints lives in
-        GenerateConfig._project_response_format_to_grammar_fields, called from
-        validate(). This wrapper just ensures rf wins over extra_configs.
-        """
+        """Stage rf so it wins over extra_configs; projection runs in GenerateConfig.validate()."""
         config.response_format = rf
 
     def _extract_generation_config(

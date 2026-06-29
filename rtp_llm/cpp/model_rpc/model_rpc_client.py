@@ -193,9 +193,7 @@ def trans_input(input_py: GenerateInput):
     generate_config_pb.combo_token_size = input_py.generate_config.combo_token_size
     for i in range(len(input_py.generate_config.banned_combo_token_ids)):
         banned_combo = generate_config_pb.banned_combo_token_ids.rows.add()
-        banned_combo.values.extend(
-            input_py.generate_config.banned_combo_token_ids[i]
-        )
+        banned_combo.values.extend(input_py.generate_config.banned_combo_token_ids[i])
 
     for role_addr in input_py.generate_config.role_addrs:
         role_addr_pb = RoleAddrPB()
@@ -462,14 +460,17 @@ class ModelRpcClient(object):
         if "grpc-status-details-bin" in metadata and error_details.ParseFromString(
             metadata["grpc-status-details-bin"]
         ):
+            # Unknown C++ codes degrade to UNKNOWN_ERROR rather than masking the real failure with ValueError.
+            try:
+                exc_type = ExceptionType(error_details.error_code)
+            except ValueError:
+                exc_type = ExceptionType.UNKNOWN_ERROR
             logging.error(
                 f"{request_desc} RPC failed: "
                 f"{e.code()}, {e.details()}, detail error code is "
-                f"{ExceptionType.from_value(error_details.error_code)}"
+                f"{exc_type.name}({error_details.error_code})"
             )
-            raise FtRuntimeException(
-                ExceptionType(error_details.error_code), error_details.error_message
-            )
+            raise FtRuntimeException(exc_type, error_details.error_message)
         else:
             logging.error(
                 f"{request_desc} RPC failed: "

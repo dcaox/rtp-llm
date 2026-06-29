@@ -77,9 +77,7 @@ TEST(XGrammarBackendTest, CompileMalformedJsonSchemaIsInvalid) {
 }
 
 TEST(XGrammarBackendTest, OversizeKeyStringRejectedAtEntry) {
-    // Caller-controlled payload above kMaxKeyStringBytes must be rejected as
-    // is_invalid without entering either cache, so an adversary cannot amplify
-    // memory by submitting many distinct large blobs.
+    // Oversize payloads must be is_invalid without entering either cache (memory amplification guard).
     XGrammarBackend backend(makeTokenizerInfoJson(), defaultOptions());
     std::string     huge(64 * 1024 + 1, 'x');
     GrammarKeyCpp   key{"json", huge};
@@ -170,15 +168,33 @@ TEST(XGrammarBackendTest, InvalidCacheRespectsByteBudget) {
     EXPECT_TRUE(backend.getCachedInvalid({"json", first_body}).empty()) << "oldest entry must be evicted";
 }
 
-// Oversize keys must be rejected at setCacheInvalid entry — mirrors getOrCompile
-// so callers (e.g. LogitsProcessorFactory) can't punch through the size guard
-// and inflate per-entry bytes past 2*kMaxKeyStringBytes before LRU eviction.
+// setCacheInvalid must reject oversize keys (mirrors getOrCompile size guard).
 TEST(XGrammarBackendTest, InvalidCacheRejectsOversizeKey) {
     XGrammarBackend   backend(makeTokenizerInfoJson(), defaultOptions());
     const std::string huge_key(XGrammarBackend::kMaxKeyStringBytes + 1, 'k');
     backend.setCacheInvalid({"json", huge_key}, "boom");
-    EXPECT_TRUE(backend.getCachedInvalid({"json", huge_key}).empty())
-        << "oversize key must not enter invalid_cache_";
+    EXPECT_TRUE(backend.getCachedInvalid({"json", huge_key}).empty()) << "oversize key must not enter invalid_cache_";
+}
+
+// invalid → valid → invalid: bytes counter must return to a per-entry value,
+// not accumulate phantom bytes from the dropped invalid on the valid transition.
+TEST(XGrammarBackendTest, InvalidCacheBytesAccountedOnValidTransition) {
+    XGrammarBackend     backend(makeTokenizerInfoJson(), defaultOptions());
+    const GrammarKeyCpp key{"json", R"({"type":"integer"})"};
+    const std::string   err = "boom";
+
+    backend.setCacheInvalid(key, err);
+    const size_t expected = XGrammarBackend::invalidEntryBytes(key.id().size(), err.size());
+    EXPECT_EQ(backend.invalid_cache_bytes_, expected);
+
+    auto compiled = backend.compileNow(key).compiled;
+    ASSERT_TRUE(compiled);
+    backend.setCache(key, compiled);
+    EXPECT_EQ(backend.invalid_cache_bytes_, 0u) << "valid transition must zero out the invalid byte counter";
+
+    backend.setCacheInvalid(key, err);
+    EXPECT_EQ(backend.invalid_cache_bytes_, expected)
+        << "second invalid must not stack with stale bytes from the first";
 }
 
 // Oversize error_messages get truncated before they enter invalid_cache_, so
