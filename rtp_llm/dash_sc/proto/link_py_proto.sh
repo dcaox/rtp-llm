@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 cd "$REPO_ROOT"
 BAZEL_BIN="$(bazel info bazel-bin 2>/dev/null || echo "bazel-out/k8-opt/bin")"
 TARGET_DIR="$BAZEL_BIN/rtp_llm/dash_sc/proto"
-for f in predict_v2_pb2.py predict_v2_pb2_grpc.py __init__.py; do
+for f in model_config_pb2.py model_config_pb2_grpc.py predict_v2_pb2.py predict_v2_pb2_grpc.py __init__.py; do
   if [ -f "$TARGET_DIR/$f" ]; then
     ln -sf "$(readlink -f "$TARGET_DIR/$f")" "$SCRIPT_DIR/$f"
     echo "linked $SCRIPT_DIR/$f -> $TARGET_DIR/$f"

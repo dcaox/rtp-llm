@@ -1,5 +1,5 @@
 # create_grpc_proto.py
-# Generate Python gRPC stubs for predict_v2. Same usage pattern as
+# Generate Python gRPC stubs for predict_v2 (and model_config). Same usage pattern as
 # rtp_llm/cpp/model_rpc/proto/create_grpc_proto.py: run once to produce pb files; no runtime generation.
 #
 # Usage (from repo root):
@@ -26,18 +26,23 @@ def main():
         f"--python_out={output_dir}",
         f"--grpc_python_out={output_dir}",
     ]
-    proto_file = os.path.join(proto_dir, "predict_v2.proto")
-    subprocess.run(cmd_base + [proto_file], check=True)
+    for name in ["model_config.proto", "predict_v2.proto"]:
+        proto_file = os.path.join(proto_dir, name)
+        subprocess.run(cmd_base + [proto_file], check=True)
 
     # Fix package-relative imports so "from rtp_llm.dash_sc.proto import ..." works.
-    # protoc generates "import predict_v2_pb2" but we need "from . import predict_v2_pb2".
-    grpc_path = os.path.join(output_dir, "predict_v2_pb2_grpc.py")
-    if os.path.isfile(grpc_path):
-        with open(grpc_path, "r") as f:
-            text = f.read()
-        text = text.replace("import predict_v2_pb2", "from . import predict_v2_pb2")
-        with open(grpc_path, "w") as f:
-            f.write(text)
+    # protoc generates "import model_config_pb2" but we need "from . import model_config_pb2".
+    for fname in ("predict_v2_pb2.py", "predict_v2_pb2_grpc.py"):
+        path = os.path.join(output_dir, fname)
+        if os.path.isfile(path):
+            with open(path, "r") as f:
+                text = f.read()
+            text = text.replace(
+                "import model_config_pb2", "from . import model_config_pb2"
+            )
+            text = text.replace("import predict_v2_pb2", "from . import predict_v2_pb2")
+            with open(path, "w") as f:
+                f.write(text)
 
     init_py = os.path.join(output_dir, "__init__.py")
     if not os.path.exists(init_py):
